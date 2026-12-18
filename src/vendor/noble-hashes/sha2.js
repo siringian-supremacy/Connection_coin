@@ -5,7 +5,7 @@
  * {@link https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf | FIPS 180-4}.
  * @module
  */
-import { _primeRoots, HashMD, SHA224_IV, SHA256_IV, SHA384_IV, SHA512_IV } from './_md.js';
+import { _primeRoots, HashMD, SHA224_IV, SHA256_IV, SHA384_IV, SHA512_IV } from './md.js';
 import { _createHasher, _wrapShortHash, clean, oidNist } from './utils.js';
 /**
  * SHA-224 / SHA-256 round constants from RFC 6234 §5.1: the first 32 bits
