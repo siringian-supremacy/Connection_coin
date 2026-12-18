@@ -1,6 +1,6 @@
 // Connection Coin service worker — caches the real app shell (relative paths,
 // so it works on GitHub Pages project subpaths) for offline use.
-const CACHE_NAME = 'connection-coin-v3-4-encrypted';
+const CACHE_NAME = 'connection-coin-v3-4-1-fix';
 const ASSETS = [
   './',
   './index.html',
@@ -20,8 +20,8 @@ const ASSETS = [
   './src/vendor/noble-hashes/sha2.js',
   './src/vendor/noble-hashes/hmac.js',
   './src/vendor/noble-hashes/utils.js',
-  './src/vendor/noble-hashes/_md.js',
-  './src/vendor/noble-hashes/_u64.js',
+  './src/vendor/noble-hashes/md.js',
+  './src/vendor/noble-hashes/u64.js',
   './src/vendor/noble-curves/secp256k1.js',
   './src/vendor/noble-curves/utils.js',
   './src/vendor/noble-curves/abstract/curve.js',
@@ -40,7 +40,10 @@ const ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(ASSETS))
+      // Cache assets one by one: cache.addAll() is atomic, so a single
+      // missing file (e.g. a host dropping underscore-prefixed names)
+      // would fail the whole install and leave a stale worker in charge.
+      .then((cache) => Promise.allSettled(ASSETS.map((a) => cache.add(a))))
       .then(() => self.skipWaiting())
   );
 });

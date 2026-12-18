@@ -1,5 +1,29 @@
 # Changelog
 
+## v3.4.1 — December 2026 (blank-page hotfix)
+
+The live demo rendered only the header/footer in v3.3/v3.4: no wizard,
+no connect prompt. Root cause: GitHub Pages runs Jekyll, which silently
+excludes underscore-prefixed files, so
+`src/vendor/noble-hashes/_md.js` (and `_u64.js`) returned 404.
+`sha2.js` imports `_md.js`, so the whole `app.js` module graph failed
+to load and nothing rendered. Local tests and CI never saw it — Node
+serves underscore files fine.
+
+### Fixed
+- Renamed vendored `_md.js` → `md.js` and `_u64.js` → `u64.js`
+  (imports updated in `sha2.js` / `md.js`); no crypto code changed.
+- Added root `.nojekyll` so Pages serves the repo as-is.
+- Service worker: cache bumped (`connection-coin-v3-4-1-fix`) and
+  install now caches assets one by one (`Promise.allSettled`) — the
+  old atomic `cache.addAll()` failed entirely on the 404s, leaving a
+  stale worker in charge.
+- Visible failure fallback: if the app has not started within
+  3 seconds, the page now shows a plain "Something didn't load" card
+  with a Try again button (clears caches + unregisters the service
+  worker, then reloads) instead of a silent blank page. `app.js`
+  sets `window.__ccReady` and hides the card if it arrives late.
+
 ## v3.4.0 — December 2026 (encrypted payloads + newcomer flow)
 
 Option C, as chosen by Edward: encrypted relay payloads + link/QR

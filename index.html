@@ -23,6 +23,16 @@
   </header>
 
   <main>
+    <!-- Shown only if the app fails to start (watchdog script at end of page) -->
+    <section class="card" id="app-error" hidden>
+      <h2>😕 Something didn't load</h2>
+      <p>Connection Coin could not start on this phone. This is usually a
+         slow connection or an old saved copy of the page. Your account and
+         coins on this phone are safe.</p>
+      <button id="app-error-reload" class="primary huge">🔄 Try again</button>
+      <p class="hint">If it keeps happening, check your internet connection
+         and tap Try again.</p>
+    </section>
     <!-- Shown when someone opens a connect / invite link -->
     <section class="card invite-banner" id="invite-banner" hidden>
       <div class="avatar big" id="invite-avatar" aria-hidden="true">?</div>
@@ -426,6 +436,31 @@
        <a href="https://github.com/siringian-supremacy/Connection_coin">See how it's built</a>.</p>
   </footer>
 
+  <script>
+    // Watchdog: if the app module has not started within 3 seconds
+    // (failed import, stale cache, very slow network), say so plainly
+    // instead of showing a blank page. app.js sets __ccReady and hides
+    // the card if it arrives late.
+    window.__ccReady = false;
+    setTimeout(function () {
+      if (!window.__ccReady) document.getElementById('app-error').hidden = false;
+    }, 3000);
+    document.getElementById('app-error-reload').onclick = function () {
+      var done = function () { location.reload(); };
+      try {
+        var jobs = [];
+        if ('caches' in window)
+          jobs.push(caches.keys().then(function (names) {
+            return Promise.all(names.map(function (n) { return caches.delete(n); }));
+          }));
+        if ('serviceWorker' in navigator)
+          jobs.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+            return Promise.all(regs.map(function (r) { return r.unregister(); }));
+          }));
+        Promise.allSettled(jobs).then(done, done);
+      } catch (e) { done(); }
+    };
+  </script>
   <script type="module" src="./src/app.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
