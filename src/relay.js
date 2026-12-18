@@ -1,4 +1,5 @@
-// Connection Coin v3.3 — serverless transport over public Nostr relays.
+// Connection Coin v3.4 — serverless transport over public Nostr relays,
+// with ENCRYPTED payloads (option C: encrypted relays + link/QR fallback).
 //
 // There is no Connection Coin server. Signed protocol events (connection
 // requests/acceptances, sealed blocks) travel as Nostr events (NIP-01)
@@ -11,15 +12,29 @@
 //     hybrid) are the source of truth and are verified before anything is
 //     applied, and blocks are merged only after full replay validation.
 // The Nostr keypair is a TRANSPORT identity only. It is not the wallet, it
-// holds no coins, and losing it loses nothing but reachability.
+// holds no coins, and losing it loses nothing but reachability. Since v3.4
+// every envelope payload is encrypted to the recipient's ML-KEM-768 public
+// key (AES-256-GCM) before it touches a relay: relays see ciphertext plus
+// minimal routing tags only — no names, no coin addresses, no connection
+// graph, not even the message type. The canonical signed connection-request
+// JSON (a, b, publicKeys, signatures, timestamp) lives INSIDE the
+// encryption, unchanged. Sender transport keys are ephemeral (one per
+// envelope) so a sender cannot be linked across messages by transport key.
+// Residual metadata, honestly: a relay still sees that *someone* sent an
+// app-tagged event to a given recipient transport key, when, and roughly
+// how big it was; the recipient transport key is stable per wallet, so
+// inbound traffic to it is linkable as traffic to one (pseudonymous)
+// transport identity. It cannot see who the people are or what they agreed.
 //
 // Event kind 30721 is in the parameterized-replaceable range (30000–39999):
-// relays keep the latest event per (pubkey, kind, "d" tag), so each block /
-// connection pair uses a unique "d" value and nothing overwrites anything
-// else. Kind 1 was rejected: it would spam people's social feeds. Only
-// single-letter tags are relay-filterable (NIP-01), so subscriptions use
-// "#p" (addressed to my transport key) and "#t" (app traffic, for blocks);
-// longer tags below are client-side metadata only.
+// relays keep the latest event per (pubkey, kind, "d" tag), so each envelope
+// uses a unique RANDOM "d" value (never addresses or block hashes — those
+// leaked the graph in v3.3) and nothing overwrites anything else. Kind 1
+// was rejected: it would spam people's social feeds. Only single-letter
+// tags are relay-filterable (NIP-01), so subscriptions use "#p" (addressed
+// to my transport key) only; blocks are no longer broadcast — each block
+// copy is encrypted to a specific known peer. Plaintext v1 envelopes
+// (v3.3) are rejected outright: accepting them would keep the leak alive.
 //
 // Consensus, honestly: eventual consistency by replay. Each phone keeps its
 // own chain, merges blocks that extend it after full validation, keeps its
@@ -33,7 +48,7 @@ import { schnorr } from './vendor/noble-curves/secp256k1.js';
 import { sha256 as sha256Bytes } from './vendor/noble-hashes/sha2.js';
 import { bytesToHex, hexToBytes } from './vendor/noble-hashes/utils.js';
 import { ConnectionEvent, Block, isValidAddress } from './blockchain.js';
-import { verify, addressFromPublicKey } from './crypto.js';
+import { verify, addressFromPublicKey, encryptForRecipient, decryptWithKem } from './crypto.js';
 
 export const RELAY_KIND = 30721;
 export const APP_TAG = 'connection-coin';
@@ -75,21 +90,36 @@ export function nostrEventId({ pubkey, created_at, kind, tags, content }) {
   return bytesToHex(sha256Bytes(new TextEncoder().encode(serialised)));
 }
 
-/** Build + Schnorr-sign a Nostr event carrying a Connection Coin envelope. */
-export function createEnvelopeEvent({ secretKey, type, payload, toNostrPublicKey = null,
-                                      dTag = null, createdAt = Math.floor(Date.now() / 1000) }) {
+const randomHex = (bytes) => bytesToHex(
+  globalThis.crypto.getRandomValues(new Uint8Array(bytes)));
+
+/**
+ * Build + Schnorr-sign a Nostr event carrying an ENCRYPTED Connection Coin
+ * envelope. The inner { type, payload } — which contains the canonical
+ * signed connection-request JSON / block JSON, names and addresses — is
+ * encrypted to the recipient's ML-KEM public key; the relay-visible content
+ * is only { v: 2, app, enc: { alg, cipherText, iv, data } } and the tags are
+ * only t=app, d=<random>, p=<recipient transport key>. The sender transport
+ * key is ephemeral unless a secretKey is explicitly supplied.
+ */
+export async function createEnvelopeEvent({ secretKey = null, type, payload,
+                                      toNostrPublicKey, recipientKemPublicKey,
+                                      createdAt = Math.floor(Date.now() / 1000) }) {
   if (!ENVELOPE_TYPES.includes(type)) throw new Error(`Unknown envelope type: ${type}`);
-  const content = JSON.stringify({ v: 1, app: APP_TAG, type, payload });
+  if (!HEX64.test(toNostrPublicKey ?? ''))
+    throw new Error('Encrypted envelopes need a recipient transport key');
+  if (!recipientKemPublicKey)
+    throw new Error('Encrypted envelopes need the recipient ML-KEM public key');
+  const inner = JSON.stringify({ v: 2, app: APP_TAG, type, payload });
+  const enc = await encryptForRecipient(recipientKemPublicKey, inner);
+  const content = JSON.stringify({ v: 2, app: APP_TAG, enc });
   if (content.length > MAX_CONTENT_BYTES) throw new Error('Envelope too large for relays');
-  const pubkey = bytesToHex(schnorr.getPublicKey(secretKey));
-  const tags = [['t', APP_TAG], ['d', dTag ?? `${type}-${createdAt}`]];
-  if (toNostrPublicKey) {
-    if (!HEX64.test(toNostrPublicKey)) throw new Error('Bad recipient transport key');
-    tags.push(['p', toNostrPublicKey]);
-  }
+  const senderSecret = secretKey ?? schnorr.keygen().secretKey; // ephemeral sender
+  const pubkey = bytesToHex(schnorr.getPublicKey(senderSecret));
+  const tags = [['t', APP_TAG], ['d', randomHex(16)], ['p', toNostrPublicKey]];
   const unsigned = { pubkey, created_at: createdAt, kind: RELAY_KIND, tags, content };
   const id = nostrEventId(unsigned);
-  const sig = bytesToHex(schnorr.sign(hexToBytes(id), secretKey));
+  const sig = bytesToHex(schnorr.sign(hexToBytes(id), senderSecret));
   return { id, ...unsigned, sig };
 }
 
@@ -110,42 +140,79 @@ export function verifyNostrEvent(event) {
   } catch { return false; }
 }
 
-/** Parse the Connection Coin envelope inside a (verified) Nostr event. */
+/** Parse the outer (encrypted) envelope of a verified Nostr event.
+ *  Returns { v: 2, app, enc } or null. Plaintext v1 envelopes (v3.3) are
+ *  rejected — they leaked names/addresses/graph to relays. */
 export function parseEnvelope(event) {
   try {
     const env = JSON.parse(event.content);
-    if (env?.v !== 1 || env?.app !== APP_TAG) return null;
-    if (!ENVELOPE_TYPES.includes(env.type) || !env.payload || typeof env.payload !== 'object')
+    if (env?.v !== 2 || env?.app !== APP_TAG) return null;
+    const enc = env.enc;
+    if (!enc || typeof enc !== 'object') return null;
+    if (typeof enc.alg !== 'string' || !enc.alg.startsWith('ML-KEM-768')) return null;
+    if (![enc.cipherText, enc.iv, enc.data].every((x) => typeof x === 'string' && x))
       return null;
+    if ('type' in env || 'payload' in env) return null; // no plaintext fields, ever
     return env;
   } catch { return null; }
 }
 
-const pairTag = (a, b) => [a, b].sort().join('|');
+/**
+ * Decrypt an envelope addressed to this wallet. Returns the inner
+ * { type, payload } or null (wrong recipient, tampered ciphertext, or not
+ * an encrypted envelope). Never throws. Only the holder of the ML-KEM
+ * secret key can read it — relays and other subscribers cannot.
+ */
+export async function decryptEnvelope(eventOrEnvelope, walletOrKemSecretKey) {
+  try {
+    const env = eventOrEnvelope?.content ? parseEnvelope(eventOrEnvelope) : eventOrEnvelope;
+    if (!env?.enc) return null;
+    const kemSecretKey = typeof walletOrKemSecretKey === 'string'
+      ? walletOrKemSecretKey : walletOrKemSecretKey?.kemSecretKey;
+    if (!kemSecretKey) return null;
+    const inner = JSON.parse(await decryptWithKem(kemSecretKey, env.enc));
+    if (inner?.v !== 2 || inner?.app !== APP_TAG) return null;
+    if (!ENVELOPE_TYPES.includes(inner.type) ||
+        !inner.payload || typeof inner.payload !== 'object') return null;
+    return inner;
+  } catch { return null; }
+}
 
 /** Envelope for a half-signed connection (request or accept) or a fully
- *  signed one (done). `from` is the sender's public identity; the protocol
- *  signatures inside `event` are what actually prove consent. */
-export function connectionEnvelope({ wallet, type, event, fromName = null,
-                                     toNostrPublicKey = null, inviteNonce = null }) {
-  const { secretKey } = ensureTransportKey(wallet);
+ *  signed one (done), encrypted to the recipient. `from` (inside the
+ *  encryption) carries the sender's public identity incl. ML-KEM +
+ *  transport keys so the recipient can reply encrypted; the protocol
+ *  signatures inside `event` are what actually prove consent. An optional
+ *  signed referral declaration rides along so the inviter's chain records
+ *  it too. */
+export async function connectionEnvelope({ wallet, type, event, fromName = null,
+                                     toNostrPublicKey, recipientKemPublicKey,
+                                     inviteNonce = null, referral = null }) {
+  ensureTransportKey(wallet);
   return createEnvelopeEvent({
-    secretKey, type, toNostrPublicKey,
-    dTag: `conn-${pairTag(event.a, event.b)}`,
+    type, toNostrPublicKey, recipientKemPublicKey,
     payload: {
       event: event.toJSON ? event.toJSON() : event,
       from: { address: wallet.address, publicKey: wallet.publicKey,
-              name: fromName, nostrPublicKey: wallet.nostrPublicKey },
+              name: fromName, nostrPublicKey: wallet.nostrPublicKey,
+              kemPublicKey: wallet.kemPublicKey ?? null },
       inviteNonce,
+      referral: referral?.toJSON ? referral.toJSON() : referral,
     },
   });
 }
 
-export function blockEnvelope({ wallet, block }) {
-  const { secretKey } = ensureTransportKey(wallet);
+/** A sealed block, encrypted to one specific known peer (chain sync is
+ *  peer-to-peer gossip now, never a plaintext broadcast). */
+export async function blockEnvelope({ wallet, block, toNostrPublicKey,
+                                      recipientKemPublicKey }) {
+  ensureTransportKey(wallet);
   return createEnvelopeEvent({
-    secretKey, type: 'block', dTag: `block-${block.hash}`,
-    payload: { block: block.toJSON ? block.toJSON() : block },
+    type: 'block', toNostrPublicKey, recipientKemPublicKey,
+    payload: { block: block.toJSON ? block.toJSON() : block,
+               from: { address: wallet.address, publicKey: wallet.publicKey,
+                       nostrPublicKey: wallet.nostrPublicKey,
+                       kemPublicKey: wallet.kemPublicKey ?? null } },
   });
 }
 

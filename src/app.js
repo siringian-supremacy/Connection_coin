@@ -1,4 +1,5 @@
-// Connection Coin — friendly UI layer.
+// Connection Coin — friendly UI layer (v3.4: encrypted relay payloads +
+// link/QR fallback, automated JSON core, seamless newcomer flow).
 // Baseline user: someone who struggles with basic computer tasks, on a phone.
 // One tap to join, share a link to connect, plain words everywhere.
 // ALL protocol/crypto logic lives in blockchain.js / crypto.js and is
@@ -14,12 +15,16 @@ import {
 import {
   createWallet, addPostQuantumKeys, hasPostQuantumKeys,
   encryptForRecipient, decryptWithKem, encryptWallet, decryptWallet,
-  bytesToB64, b64ToBytes, addressFromPublicKey,
 } from './crypto.js';
+import {
+  encodeLinkPayload, decodeLinkPayload, buildConnectInvite, parseConnectInvite,
+  inviteState, prepareAccept, parseAcceptPayload, buildDonePayload,
+  parseDonePayload, completeAccept, adoptDoneConnection, ensureFlowKeys,
+} from './flow.js';
 import {
   RelayClient, DEFAULT_RELAYS, RELAY_KIND, isRelayUrl,
   ensureTransportKey, transportPublicKeyOf,
-  connectionEnvelope, blockEnvelope, verifyConnectionSignatures,
+  connectionEnvelope, blockEnvelope, decryptEnvelope, verifyConnectionSignatures,
   shouldPromptRequest, mergeRemoteBlock, prunePending,
 } from './relay.js';
 import { drawQr } from './qr.js';
@@ -46,7 +51,7 @@ const K = {
   relays: 'connection-coin-relays-v1',          // custom relay list (Advanced)
   issuedInvites: 'connection-coin-issued-invites-v1', // [{nonce, used, at}]
   pendingRequests: 'connection-coin-pending-requests-v1',
-  peers: 'connection-coin-peers-v1',            // address -> {name, publicKey, nostrPublicKey}
+  peers: 'connection-coin-peers-v1',            // address -> {name, publicKey, nostrPublicKey, kemPublicKey}
 };
 function load(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
@@ -73,6 +78,7 @@ let relayClient = null;
 let relayQueue = Promise.resolve();             // serialise relay-driven chain changes
 const orphanBlocks = new Map();                 // hash -> block awaiting its parent
 let scanStream = null;
+let resolvedAccept = null; // decrypted ?accept= payload, once wallet is open
 
 function loadChain() {
   try {
@@ -91,50 +97,11 @@ function download(name, data) {
   a.download = name; a.click(); URL.revokeObjectURL(a.href);
 }
 
-// --- link payloads: JSON -> base64url, so connecting is just sharing a link ---
-const encodePayload = (obj) =>
-  bytesToB64(new TextEncoder().encode(JSON.stringify(obj)))
-    .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
-function decodePayload(s) {
-  try {
-    const b64 = s.replaceAll('-', '+').replaceAll('_', '/');
-    return JSON.parse(new TextDecoder().decode(b64ToBytes(b64)));
-  } catch { return null; }
-}
-
-
-// Compact connect-link payload (keeps links/QR codes small): the address is
-// derived from the public key, the key travels as its raw EC point (the
-// fixed SPKI header is re-added on receipt), and the transport key is
-// base64url. Old links ({a, p: SPKI, r: hex}) still parse.
-const SPKI_P256_PREFIX = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE';
-const b64url = (bytes) => bytesToB64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
-const unb64url = (s) => b64ToBytes(s.replaceAll('-', '+').replaceAll('_', '/'));
-function parseConnectPayload(connect) {
-  try {
-    if (!connect || typeof connect.p !== 'string') return null;
-    let publicKey;
-    if (connect.p.startsWith('MFkw')) publicKey = connect.p;        // old link
-    else {
-      const point = unb64url(connect.p);
-      if (point.length !== 65 || point[0] !== 0x04) return null;
-      publicKey = bytesToB64(new Uint8Array(
-        [...b64ToBytes(SPKI_P256_PREFIX).subarray(0, 26), ...point]));
-    }
-    const address = addressFromPublicKey(publicKey);
-    if (connect.a && connect.a !== address) return null;           // tampered link
-    let nostrPublicKey = null;
-    if (/^[0-9a-f]{64}$/.test(connect.r ?? '')) nostrPublicKey = connect.r;
-    else if (typeof connect.r === 'string') {
-      const raw = unb64url(connect.r);
-      if (raw.length === 32)
-        nostrPublicKey = [...raw].map((b) => b.toString(16).padStart(2, '0')).join('');
-    }
-    return { name: String(connect.n ?? '').slice(0, 30) || null, address, publicKey,
-      nostrPublicKey,
-      inviteNonce: typeof connect.i === 'string' ? connect.i.slice(0, 64) : null };
-  } catch { return null; }
-}
+// --- link payloads (src/flow.js): JSON -> base64url; reply/done payloads
+// are ML-KEM-encrypted to the other person, connect links carry the
+// inviter's ML-KEM public key so a newcomer's first accept is encrypted ---
+const encodePayload = encodeLinkPayload;
+const decodePayload = decodeLinkPayload;
 
 // Capture invite / acceptance / done links, remember them across the
 // create-account and unlock steps, then clean the address bar.
@@ -142,7 +109,7 @@ function parseConnectPayload(connect) {
   const params = new URLSearchParams(location.search);
   const connect = params.get('connect') ? decodePayload(params.get('connect')) : null;
   const ref = params.get('ref');
-  const invite = parseConnectPayload(connect);
+  const invite = parseConnectInvite(connect);
   if (invite) {
     save(K.pendingInvite, invite);
     localStorage.setItem(K.pendingReferrer, invite.address);
@@ -154,9 +121,9 @@ function parseConnectPayload(connect) {
   }
   if (ref && ADDRESS_RE.test(ref)) localStorage.setItem(K.pendingReferrer, ref);
   const accept = params.get('accept') ? decodePayload(params.get('accept')) : null;
-  if (accept?.e) save(K.pendingAccept, { name: String(accept.n ?? '').slice(0, 30) || null, event: accept.e });
+  if (accept?.e || accept?.enc) save(K.pendingAccept, { payload: accept });
   const done = params.get('done') ? decodePayload(params.get('done')) : null;
-  if (done?.e) save(K.pendingDone, { name: String(done.n ?? '').slice(0, 30) || null, event: done.e });
+  if (done?.e || done?.enc) save(K.pendingDone, { payload: done });
   if (params.has('connect') || params.has('ref') || params.has('accept') || params.has('done'))
     history.replaceState(null, '', location.pathname);
 })();
@@ -237,11 +204,8 @@ function render() {
   $('tier2').disabled = !hasAccount || chain.tierOf(wallet.address) >= 2;
   if (!hasAccount) return;
 
-  if (!hasPostQuantumKeys(wallet)) { // older account: upgrade silently
-    addPostQuantumKeys(wallet); persistWallet();
-  }
-  if (!transportPublicKeyOf(wallet)) { // v3.3: transport key for relays
-    ensureTransportKey(wallet); persistWallet();
+  if (!hasPostQuantumKeys(wallet) || !transportPublicKeyOf(wallet)) {
+    ensureFlowKeys(wallet); persistWallet(); // older account: upgrade silently
   }
   const balance = chain.balanceOf(wallet.address);
   const credit = chain.creditOf(wallet.address);
@@ -310,9 +274,16 @@ function renderInviteBanner() {
   const who = invite.name || 'A friend';
   $('invite-avatar').textContent = initialOf(invite.name);
   $('invite-avatar').className = 'avatar big' + (invite.address === FOUNDER_ADDRESS ? ' gold' : '');
-  if (wallet && invite.address === wallet.address) {
+  const state = inviteState({ wallet, chain, invite });
+  if (state === 'own-link') {
     $('invite-title').textContent = 'This is your own connect link';
     $('invite-text').textContent = 'Share it with a friend — when they tap Yes, you both move closer to earning a coin.';
+    $('invite-accept').hidden = true;
+    return;
+  }
+  if (state === 'already-connected') {
+    $('invite-title').textContent = `You're already connected with ${who} ✓`;
+    $('invite-text').textContent = 'No need to connect again — each pair of people connects once. Share your own link below to meet someone new.';
     $('invite-accept').hidden = true;
     return;
   }
@@ -321,6 +292,8 @@ function renderInviteBanner() {
   $('invite-text').textContent = invite.address === FOUNDER_ADDRESS
     ? 'Edward started Connection Coin. Connecting with him early can earn you a founding badge and bonus coins.'
     : 'Connecting is free and takes one tap. You both move closer to earning a coin.';
+  if (state === 'newcomer' && !lockedKeystore)
+    $('invite-text').textContent += ' New here? Create your free account below — one tap — and we will finish connecting you automatically.';
   $('invite-accept').textContent = wallet ? '✅ Yes, connect' : '✅ Yes — create my free account';
 }
 
@@ -328,9 +301,9 @@ function renderAcceptBanner() {
   const accept = pendingAccept();
   $('accept-banner').hidden = !accept;
   if (!accept) return;
-  const who = accept.name || 'A friend';
-  $('accept-avatar').textContent = initialOf(accept.name);
-  $('accept-title').textContent = `${who} said yes! 🎉`;
+  const who = resolvedAccept?.name || null;
+  $('accept-avatar').textContent = initialOf(who);
+  $('accept-title').textContent = who ? `${who} said yes! 🎉` : 'Someone said yes! 🎉';
 }
 
 function renderFounding() {
@@ -510,15 +483,26 @@ async function persistWallet() {
   }
 }
 async function afterAccountReady(statusEl, message) {
-  if (wallet && !transportPublicKeyOf(wallet)) {
-    ensureTransportKey(wallet); await persistWallet();
+  if (wallet) {
+    const before = JSON.stringify([wallet.kemPublicKey, wallet.nostrPublicKey]);
+    ensureFlowKeys(wallet); // ML-KEM + transport keys for encrypted flow
+    if (JSON.stringify([wallet.kemPublicKey, wallet.nostrPublicKey]) !== before)
+      await persistWallet();
   }
   startRelays(); // (re)subscribe addressed to this account
+  await resolvePendingAccept();
   render();
   if (statusEl && message) { statusEl.className = 'ok'; statusEl.textContent = message; }
   await processPendingDone();
   if (pendingInvite() && wallet && pendingInvite().address !== wallet.address)
     await acceptInvite();
+}
+
+async function resolvePendingAccept() {
+  const pending = pendingAccept();
+  resolvedAccept = (pending && wallet)
+    ? await parseAcceptPayload(pending.payload ?? pending, wallet) : null;
+  return resolvedAccept;
 }
 
 $('create-account').onclick = async () => {
@@ -561,16 +545,18 @@ $('unlock-password').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') $('unlock-btn').click();
 });
 
-// --- connecting via links (signing happens behind the scenes) ---
+// --- connecting via links (signing + encryption behind the scenes) ---
 async function declareReferralIfAny() {
   const ref = pendingReferrer();
-  if (!wallet || !ref || ref === wallet.address) return;
-  if (chain.state.referrals.has(wallet.address) || chain.isEstablished(wallet.address)) return;
+  if (!wallet || !ref || ref === wallet.address) return null;
+  if (chain.state.referrals.has(wallet.address) || chain.isEstablished(wallet.address)) return null;
   try {
-    await chain.addReferral(await createSignedReferral(wallet, ref));
-    chain.sealBlock(); saveChain(); publishLatestBlock();
+    const referral = await createSignedReferral(wallet, ref);
+    await chain.addReferral(referral);
+    chain.sealBlock(); saveChain();
     localStorage.removeItem(K.pendingReferrer);
-  } catch { /* already declared or too late — nothing the user must fix */ }
+    return referral;
+  } catch { return null; /* already declared or too late — nothing to fix */ }
 }
 
 async function acceptInvite() {
@@ -578,27 +564,22 @@ async function acceptInvite() {
   const status = $('invite-status');
   if (!invite) return;
   if (!wallet) {
+    // Newcomer main path: one-tap account creation below, then
+    // afterAccountReady() calls acceptInvite() again automatically.
     $('welcome-card').hidden = lockedKeystore ? true : false;
     (lockedKeystore ? $('unlock-card') : $('welcome-card'))
       .scrollIntoView({ behavior: 'smooth' });
     status.className = '';
     status.textContent = lockedKeystore
       ? 'Open your account first, then tap Yes again.'
-      : 'Create your free account below — it takes one tap — and we will finish connecting you.';
+      : 'Create your free account below — it takes one tap — and we will finish connecting you automatically.';
     return;
   }
-  if (invite.address === wallet.address) { render(); return; }
-  if (chain.connectionsOf(wallet.address).includes(invite.address)) {
-    status.className = 'ok';
-    status.textContent = `You are already connected with ${invite.name || 'this person'} ✓`;
-    save(K.pendingInvite, null);
-    return;
-  }
+  const state = inviteState({ wallet, chain, invite });
+  if (state === 'own-link' || state === 'already-connected') { render(); return; }
   try {
-    await declareReferralIfAny();
-    if (!invite.publicKey) {
-      // Address-only invite: joining + referral recorded; the connection
-      // itself needs their full connect link.
+    if (state === 'address-only') {
+      await declareReferralIfAny();
       save(K.pendingInvite, null); render();
       $('home-status').className = 'ok';
       $('home-status').textContent =
@@ -606,37 +587,39 @@ async function acceptInvite() {
         'so you can finish connecting and start earning.';
       return;
     }
-    // Sign my half now and send it automatically through the relays; their
-    // phone finishes the connection by itself. The reply link stays as a
-    // fallback for when either phone is offline. The user never sees a key,
-    // a file, or the word "signature".
-    const event = new ConnectionEvent({
-      a: wallet.address, b: invite.address,
-      publicKeyA: wallet.publicKey, publicKeyB: invite.publicKey,
-    });
-    await signConnection(event, wallet);
+    // Automated JSON core: half-sign the connection request, declare the
+    // referral, encrypt the accept to the inviter (relay + reply link).
+    // The user never sees a key, a file, or the word "signature".
+    const prepared = await prepareAccept(
+      { wallet, name: myName(), invite, chain });
+    if (prepared.status !== 'accepted') { render(); return; }
+    if (prepared.referral) { // already sealed locally by prepareAccept
+      saveChain();
+      localStorage.removeItem(K.pendingReferrer);
+    }
     if (invite.name) { contacts[invite.address] = invite.name; save(K.contacts, contacts); }
     rememberPeer({ address: invite.address, name: invite.name,
-      publicKey: invite.publicKey, nostrPublicKey: invite.nostrPublicKey });
-    const sent = publishSafe(connectionEnvelope({ wallet, type: 'connect-accept',
-      event, fromName: myName(), toNostrPublicKey: invite.nostrPublicKey,
-      inviteNonce: invite.inviteNonce }));
+      publicKey: invite.publicKey, nostrPublicKey: invite.nostrPublicKey,
+      kemPublicKey: invite.kemPublicKey });
+    const sent = prepared.envelope ? publishSafe(prepared.envelope) : 0;
     replyLink = `${location.origin}${location.pathname}?accept=` +
-      encodePayload({ n: myName(), e: event.toJSON() });
+      encodePayload(prepared.replyPayload);
     save(K.pendingInvite, null);
     $('invite-title').textContent = sent ? 'Done! 🎉' : 'Almost done! 🎉';
     $('invite-text').textContent = sent
-      ? `You said yes to ${invite.name || 'your friend'} — we've sent it automatically. ` +
+      ? `You said yes to ${invite.name || 'your friend'} — we've sent it automatically and privately. ` +
         'You will be connected as soon as their phone next opens the app. ' +
         'If nothing happens, send the reply link below instead.'
-      : `You said yes to ${invite.name || 'your friend'}. You seem to be offline, ` +
-        'so send the reply back and you will be connected.';
+      : `You said yes to ${invite.name || 'your friend'}. ` +
+        'Send the reply back (one tap below) and you will be connected — ' +
+        'it also works with no internet on either phone, as long as the link reaches them.';
     $('invite-accept').hidden = true;
     $('invite-reply').hidden = false;
     $('invite-banner').hidden = false;
     status.textContent = '';
     render();
     $('invite-banner').hidden = false; // render() hides it without an invite
+    $('invite-reply').hidden = false;
   } catch (err) {
     status.className = 'err'; status.textContent = friendlyError(err);
   }
@@ -657,10 +640,11 @@ $('invite-reply-copy').onclick = async () => {
   } catch { $('invite-status').textContent = `Copy this reply link: ${replyLink}`; }
 };
 
+let doneLink = null; // encrypted "we're connected" link to share back offline
 $('accept-finish').onclick = async () => {
-  const accept = pendingAccept();
+  const pending = pendingAccept();
   const status = $('accept-status');
-  if (!accept) return;
+  if (!pending) return;
   if (!wallet) {
     status.className = '';
     status.textContent = lockedKeystore
@@ -671,67 +655,99 @@ $('accept-finish').onclick = async () => {
     return;
   }
   try {
-    const event = ConnectionEvent.fromJSON(accept.event);
-    const other = event.a === wallet.address ? event.b : event.a;
+    const accept = resolvedAccept ?? await resolvePendingAccept();
+    if (!accept) throw new Error('This reply was meant for a different account on a different phone.');
+    const result = await completeAccept({ chain, wallet, accept });
+    const other = result.event.a === wallet.address ? result.event.b : result.event.a;
     if (accept.name) { contacts[other] = accept.name; save(K.contacts, contacts); }
-    const before = chain.balanceOf(wallet.address);
-    await signConnection(event, wallet);       // my half, behind the scenes
-    await chain.addConnection(event);
-    chain.sealBlock(); saveChain();
-    publishSafe(connectionEnvelope({ wallet, type: 'connect-done', event,
-      fromName: myName(), toNostrPublicKey: peers[other]?.nostrPublicKey ?? null }));
+    if (accept.from) rememberPeer(accept.from);
+    saveChain();
+    const peer = peers[other];
+    let sent = 0;
+    if (peer?.nostrPublicKey && peer?.kemPublicKey) {
+      sent = publishSafe(await connectionEnvelope({ wallet, type: 'connect-done',
+        event: result.event, fromName: myName(),
+        toNostrPublicKey: peer.nostrPublicKey,
+        recipientKemPublicKey: peer.kemPublicKey }));
+    }
     publishLatestBlock();
+    doneLink = `${location.origin}${location.pathname}?done=` +
+      encodePayload(await buildDonePayload(
+        { wallet, name: myName(), event: result.event, from: peer }));
     save(K.pendingAccept, null);
-    const earned = chain.balanceOf(wallet.address) - before;
+    resolvedAccept = null;
     render();
+    $('accept-banner').hidden = false;
+    $('accept-finish').hidden = true;
+    $('accept-done').hidden = false;
+    $('accept-done-text').textContent = sent
+      ? "We've told them automatically. If they don't see it, send this link back instead."
+      : 'One last step: send this link back so they know you are connected. It works offline too.';
     $('home-status').className = 'ok';
-    $('home-status').textContent = earned > 0
-      ? `🤝 Connected with ${accept.name || 'your friend'} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
-      : `🤝 Connected with ${accept.name || 'your friend'}! Keep connecting to earn your first coin.`;
+    $('home-status').textContent = result.status === 'already-connected'
+      ? `You're already connected with ${accept.name || 'your friend'} ✓`
+      : result.earned > 0
+        ? `🤝 Connected with ${accept.name || 'your friend'} — and you earned ${fmt(result.earned, 6)} coin(s)! 🎉`
+        : `🤝 Connected with ${accept.name || 'your friend'}! Keep connecting to earn your first coin.`;
     $('home-card').scrollIntoView({ behavior: 'smooth' });
   } catch (err) {
     status.className = 'err'; status.textContent = friendlyError(err);
   }
 };
-$('accept-dismiss').onclick = () => { save(K.pendingAccept, null); render(); };
+$('accept-dismiss').onclick = () => {
+  save(K.pendingAccept, null); resolvedAccept = null; doneLink = null; render();
+};
+$('accept-done-share').onclick = () =>
+  shareLink(doneLink, `We're connected on Connection Coin! 🎉 Tap to see it on your phone.`,
+    $('accept-status'));
+$('accept-done-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(doneLink);
+    $('accept-status').className = 'ok';
+    $('accept-status').textContent = 'Link copied ✓ Send it back to your friend.';
+  } catch { $('accept-status').textContent = `Copy this link: ${doneLink}`; }
+};
 
 // A "done" link carries the fully-agreed connection back to the first person.
 async function processPendingDone() {
-  const done = load(K.pendingDone);
-  if (!done || !wallet) return;
+  const pending = load(K.pendingDone);
+  if (!pending || !wallet) return;
   save(K.pendingDone, null);
   try {
+    const done = await parseDonePayload(pending.payload ?? pending, wallet);
+    if (!done) return;
+    const result = await adoptDoneConnection(
+      { chain, wallet, event: done.event });
     const event = ConnectionEvent.fromJSON(done.event);
     const other = event.a === wallet.address ? event.b : event.a;
     if (done.name) { contacts[other] = done.name; save(K.contacts, contacts); }
-    if (chain.connectionsOf(wallet.address).includes(other)) return;
-    const before = chain.balanceOf(wallet.address);
-    await chain.addConnection(event);
-    chain.sealBlock(); saveChain(); publishLatestBlock(); render();
-    const earned = chain.balanceOf(wallet.address) - before;
+    if (done.from) rememberPeer(done.from);
+    saveChain(); publishLatestBlock(); render();
+    if (result.status === 'already-connected') return;
     $('home-status').className = 'ok';
-    $('home-status').textContent = earned > 0
-      ? `🤝 You are now connected with ${done.name || 'your friend'} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
-      : `🤝 You are now connected with ${done.name || 'your friend'}!`;
+    $('home-status').textContent = result.badge
+      ? `🏅 You're connected — and you claimed founding spot #${result.badge.number}! ` +
+        `Your bonus coins are in your balance. 🎉`
+      : result.earned > 0
+        ? `🤝 You are now connected with ${done.name || 'your friend'} — and you earned ${fmt(result.earned, 6)} coin(s)! 🎉`
+        : `🤝 You are now connected with ${done.name || 'your friend'}! Watch the dots — you're closer to a coin.`;
   } catch { /* stale or meant for another account — stay quiet */ }
 }
 
 function myConnectLink() {
-  // Each link/QR carries a one-time invite code. When a friend accepts, my
-  // phone recognises the code and finishes connecting automatically; an
+  // Each link/QR carries a one-time invite code plus my ML-KEM public key,
+  // so a friend's accept is encrypted to me from their very first message —
+  // even if they had no account before tapping the link. When they accept,
+  // my phone recognises the code and finishes connecting automatically; an
   // acceptance without a live code becomes a prompt I approve myself.
+  ensureFlowKeys(wallet);
   const nonce = [...crypto.getRandomValues(new Uint8Array(8))]
     .map((b) => b.toString(16).padStart(2, '0')).join('');
   const issued = (load(K.issuedInvites) ?? []).slice(-49);
   issued.push({ nonce, used: false, at: Date.now() });
   save(K.issuedInvites, issued);
-  const point = b64ToBytes(wallet.publicKey).subarray(26); // raw EC point
-  const transport = transportPublicKeyOf(wallet);
   return `${location.origin}${location.pathname}?connect=` +
-    encodePayload({ n: myName(), p: b64url(point),
-      r: transport ? b64url(Uint8Array.from(
-        transport.match(/../g).map((h) => parseInt(h, 16)))) : null,
-      i: nonce });
+    encodePayload(buildConnectInvite({ wallet, name: myName(), inviteNonce: nonce }));
 }
 $('share-link').onclick = () => shareLink(myConnectLink(),
   `${myName()} wants to connect with you on Connection Coin — tap Yes and you both earn towards a coin.`,
@@ -787,7 +803,7 @@ $('scan-stop').onclick = stopScan;
 function handleScannedLink(value) {
   let url;
   try { url = new URL(value); } catch { return false; }
-  const invite = parseConnectPayload(url.searchParams.get('connect')
+  const invite = parseConnectInvite(url.searchParams.get('connect')
     ? decodePayload(url.searchParams.get('connect')) : null);
   if (!invite) return false;
   stopScan();
@@ -799,10 +815,12 @@ function handleScannedLink(value) {
 }
 
 // --- serverless transport: public relays, no Connection Coin server ---
-// Signed requests/acceptances/blocks travel through free Nostr relays.
-// Relays are untrusted couriers; protocol signatures + replay validation
-// decide truth here. Offline is fine: publishing queues, links/QR work,
-// and everything syncs when the app next opens.
+// Signed requests/acceptances/blocks travel through free Nostr relays,
+// ENCRYPTED to the recipient (ML-KEM-768 + AES-256-GCM): relays see
+// ciphertext + routing tags only, never names/addresses/graph. Relays are
+// untrusted couriers; protocol signatures + replay validation decide truth
+// here. Offline is fine: publishing queues, encrypted links/QR work, and
+// everything syncs when the app next opens.
 const relayList = () => {
   const custom = load(K.relays);
   return Array.isArray(custom) && custom.filter(isRelayUrl).length
@@ -834,10 +852,11 @@ function startRelays() {
         .catch(() => { /* one bad message must not stop sync */ });
     },
   });
-  const filters = [{ kinds: [RELAY_KIND], '#t': ['connection-coin'], limit: 200 }];
+  // Subscribe ONLY to envelopes addressed to my transport key. There is no
+  // broadcast feed any more: blocks are encrypted peer-to-peer, so other
+  // people's ciphertext is useless (and none of our business) anyway.
   const me = transportPublicKeyOf(wallet);
-  if (me) filters.unshift({ kinds: [RELAY_KIND], '#p': [me], limit: 100 });
-  relayClient.subscribe(filters);
+  relayClient.subscribe(me ? [{ kinds: [RELAY_KIND], '#p': [me], limit: 100 }] : []);
   relayClient.connect();
   updateRelayStatusUI(relayClient.status());
 }
@@ -848,25 +867,37 @@ const demoAddresses = () => new Set([
   ...demoPeople.map((p) => p.wallet.address),
   ...(demoAttestor ? [demoAttestor.address] : []),
 ]);
-/** Publish the latest sealed block, unless it is practice-only (practice
- *  people/attestations are local to this phone and must not pollute the
- *  shared record other phones merge). */
+/** Send the latest sealed block, encrypted separately to each known real
+ *  peer (peer-to-peer gossip — never a plaintext broadcast). Practice
+ *  blocks are local-only and never published. Fire-and-forget: publishing
+ *  queues while offline and flushes on reconnect. */
 function publishLatestBlock() {
-  if (!wallet) return 0;
+  if (!wallet) return;
   const block = chain.latestBlock;
   const demo = demoAddresses();
   const touchesDemo =
     block.connections.some((c) => demo.has(c.a) || demo.has(c.b)) ||
     block.attestations.some((a) => demo.has(a.address) || demo.has(a.attestor)) ||
     block.transactions.some((t) => demo.has(t.from) || demo.has(t.to));
-  if (touchesDemo || block.index === 0) return 0;
-  return publishSafe(blockEnvelope({ wallet, block }));
+  if (touchesDemo || block.index === 0) return;
+  const recipients = Object.entries(peers)
+    .filter(([address, peer]) => address !== wallet.address && !demo.has(address) &&
+      peer?.nostrPublicKey && peer?.kemPublicKey)
+    .slice(0, 25);
+  (async () => {
+    for (const [, peer] of recipients) {
+      publishSafe(await blockEnvelope({ wallet, block,
+        toNostrPublicKey: peer.nostrPublicKey,
+        recipientKemPublicKey: peer.kemPublicKey }));
+    }
+  })().catch(() => { /* sync retries on next block/open */ });
 }
 function rememberPeer(from) {
   if (!from?.address || !ADDRESS_RE.test(from.address)) return;
   peers[from.address] = { name: from.name ?? peers[from.address]?.name ?? null,
     publicKey: from.publicKey ?? peers[from.address]?.publicKey ?? null,
-    nostrPublicKey: from.nostrPublicKey ?? peers[from.address]?.nostrPublicKey ?? null };
+    nostrPublicKey: from.nostrPublicKey ?? peers[from.address]?.nostrPublicKey ?? null,
+    kemPublicKey: from.kemPublicKey ?? peers[from.address]?.kemPublicKey ?? null };
   save(K.peers, peers);
   if (from.name) { contacts[from.address] = String(from.name).slice(0, 30); save(K.contacts, contacts); }
 }
@@ -876,30 +907,43 @@ function notifyHome(message) {
   $('home-status').textContent = message;
 }
 
-/** Complete a connection I am party to: countersign if needed, seal,
- *  publish the finished connection + block so the other phone syncs. */
-async function completeConnection(event, from) {
+/** Complete a connection I am party to: record referral, countersign if
+ *  needed, seal, publish the finished connection (encrypted) + block
+ *  gossip so the other phone syncs. */
+async function completeConnection(event, from, referral = null) {
+  const result = await completeAccept({ chain, wallet,
+    accept: { event: event.toJSON(), referral, from, name: from?.name ?? null } });
+  saveChain();
   const other = event.a === wallet.address ? event.b : event.a;
-  const before = chain.balanceOf(wallet.address);
-  const mine = event.a === wallet.address ? event.signatureA : event.signatureB;
-  if (!mine) await signConnection(event, wallet);
-  await chain.addConnection(event);
-  chain.sealBlock(); saveChain();
-  publishSafe(connectionEnvelope({ wallet, type: 'connect-done', event,
-    fromName: myName(), toNostrPublicKey: from?.nostrPublicKey ?? peers[other]?.nostrPublicKey ?? null }));
+  const peer = peers[other];
+  if (peer?.nostrPublicKey && peer?.kemPublicKey) {
+    publishSafe(await connectionEnvelope({ wallet, type: 'connect-done',
+      event: result.event, fromName: myName(),
+      toNostrPublicKey: peer.nostrPublicKey,
+      recipientKemPublicKey: peer.kemPublicKey }));
+  }
   publishLatestBlock();
-  const earned = chain.balanceOf(wallet.address) - before;
   const who = from?.name || nameOf(other);
-  notifyHome(earned > 0
-    ? `🤝 Connected with ${who} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
-    : `🤝 Connected with ${who}! Keep connecting to earn your first coin.`);
-  return earned;
+  const badge = chain.foundingBadgeOf(wallet.address);
+  notifyHome(result.status === 'already-connected'
+    ? `You're already connected with ${who} ✓`
+    : badge && other === FOUNDER_ADDRESS
+      ? `🏅 Connected with ${who} — founding spot #${badge.number} is yours, bonus included! 🎉`
+      : result.earned > 0
+        ? `🤝 Connected with ${who} — and you earned ${fmt(result.earned, 6)} coin(s)! 🎉`
+        : `🤝 Connected with ${who}! Keep connecting to earn your first coin.`);
+  return result.earned;
 }
 
 async function handleRelayEnvelope(envelope, nostrEvent) {
-  const { type, payload } = envelope;
-  if (type === 'block') return handleRemoteBlock(payload.block);
-  if (!wallet) return; // requests wait on relays until an account exists
+  if (!wallet) return; // envelopes wait on relays until an account exists
+  const inner = await decryptEnvelope(envelope, wallet);
+  if (!inner) return; // not addressed to me / tampered / legacy plaintext
+  const { type, payload } = inner;
+  if (type === 'block') {
+    if (payload.from) rememberPeer(payload.from);
+    return handleRemoteBlock(payload.block);
+  }
   const from = payload.from;
   if (!from?.address || from.address === wallet.address) return;
   const { valid, signedBy, event } = await verifyConnectionSignatures(payload.event);
@@ -912,13 +956,14 @@ async function handleRelayEnvelope(envelope, nostrEvent) {
 
   if (type === 'connect-done') {
     if (signedBy.length !== 2) return;
-    const before = chain.balanceOf(wallet.address);
-    await chain.addConnection(event);
-    chain.sealBlock(); saveChain(); publishLatestBlock();
-    const earned = chain.balanceOf(wallet.address) - before;
-    notifyHome(earned > 0
-      ? `🤝 You are now connected with ${from.name || nameOf(other)} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
-      : `🤝 You are now connected with ${from.name || nameOf(other)}!`);
+    const result = await adoptDoneConnection(
+      { chain, wallet, event: payload.event });
+    saveChain(); publishLatestBlock();
+    notifyHome(result.badge
+      ? `🏅 You're connected with ${from.name || nameOf(other)} — founding spot #${result.badge.number} claimed, bonus in your balance! 🎉`
+      : result.earned > 0
+        ? `🤝 You are now connected with ${from.name || nameOf(other)} — and you earned ${fmt(result.earned, 6)} coin(s)! 🎉`
+        : `🤝 You are now connected with ${from.name || nameOf(other)}! Watch the dots — you're closer to a coin.`);
     return;
   }
   if (type === 'connect-accept') {
@@ -930,14 +975,14 @@ async function handleRelayEnvelope(envelope, nostrEvent) {
     const match = issued.find((i) => i.nonce === payload.inviteNonce && !i.used);
     if (match && payload.inviteNonce) {
       match.used = true; save(K.issuedInvites, issued);
-      await completeConnection(event, from);
+      await completeConnection(event, from, payload.referral ?? null);
       return;
     }
   }
   // connect-request, or an accept without a live invite: ask the human.
   const incoming = { pairKey: event.pairKey, fromAddress: from.address,
-    from, event: event.toJSON(), receivedAt: Date.now(),
-    nostrEventId: nostrEvent.id };
+    from, event: event.toJSON(), referral: payload.referral ?? null,
+    receivedAt: Date.now(), nostrEventId: nostrEvent.id };
   pendingRequests = pendingRequests.filter(
     (p) => Date.now() - p.receivedAt <= 7 * 24 * 3600 * 1000);
   if (shouldPromptRequest(pendingRequests, incoming)) {
@@ -1029,7 +1074,7 @@ async function acceptRequest(request) {
     if (!valid || !event) throw new Error('That request could not be verified.');
     pendingRequests = pendingRequests.filter((p) => p.pairKey !== request.pairKey);
     save(K.pendingRequests, pendingRequests);
-    await completeConnection(event, request.from);
+    await completeConnection(event, request.from, request.referral ?? null);
   } catch (err) {
     status.className = 'err'; status.textContent = friendlyError(err);
   }
@@ -1302,16 +1347,20 @@ $('request-relay-btn').onclick = async () => {
     const peerNostr = $('peer-nostr-pubkey').value.trim();
     if (!/^[0-9a-f]{64}$/.test(peerNostr))
       throw new Error('Their transport public key (64 hex) is needed for automatic delivery — it is in their connect link/QR, or use the JSON file.');
+    const peerKem = $('peer-kem-pubkey-request').value.trim();
+    if (!peerKem)
+      throw new Error('Their ML-KEM public key is needed so the request travels encrypted — it is in their connect link, or use the JSON file.');
     const event = new ConnectionEvent({
       a: wallet.address, b: $('peer-address').value.trim(),
       publicKeyA: wallet.publicKey, publicKeyB: $('peer-pubkey').value.trim(),
     });
     await signConnection(event, wallet);
-    const sent = publishSafe(connectionEnvelope({ wallet, type: 'connect-request',
-      event, fromName: myName(), toNostrPublicKey: peerNostr }));
+    const sent = publishSafe(await connectionEnvelope({ wallet, type: 'connect-request',
+      event, fromName: myName(), toNostrPublicKey: peerNostr,
+      recipientKemPublicKey: peerKem }));
     status.className = 'ok';
     status.textContent = sent
-      ? 'Request sent via relays ✓ They approve with one tap; you connect automatically.'
+      ? 'Encrypted request sent via relays ✓ They approve with one tap; you connect automatically.'
       : 'You are offline — the request is queued and will send when you reconnect.';
   } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
 };
@@ -1437,4 +1486,7 @@ $('reset-chain').onclick = () => {
 
 startRelays();
 render();
-if (wallet) processPendingDone();
+if (wallet) {
+  resolvePendingAccept().then(render);
+  processPendingDone();
+}
