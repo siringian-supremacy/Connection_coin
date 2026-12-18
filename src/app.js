@@ -14,8 +14,15 @@ import {
 import {
   createWallet, addPostQuantumKeys, hasPostQuantumKeys,
   encryptForRecipient, decryptWithKem, encryptWallet, decryptWallet,
-  bytesToB64, b64ToBytes,
+  bytesToB64, b64ToBytes, addressFromPublicKey,
 } from './crypto.js';
+import {
+  RelayClient, DEFAULT_RELAYS, RELAY_KIND, isRelayUrl,
+  ensureTransportKey, transportPublicKeyOf,
+  connectionEnvelope, blockEnvelope, verifyConnectionSignatures,
+  shouldPromptRequest, mergeRemoteBlock, prunePending,
+} from './relay.js';
+import { drawQr } from './qr.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
@@ -36,6 +43,10 @@ const K = {
   pendingAccept: 'connection-coin-pending-accept-v1',
   pendingDone: 'connection-coin-pending-done-v1',
   pendingReferrer: 'connection-coin-pending-referrer',
+  relays: 'connection-coin-relays-v1',          // custom relay list (Advanced)
+  issuedInvites: 'connection-coin-issued-invites-v1', // [{nonce, used, at}]
+  pendingRequests: 'connection-coin-pending-requests-v1',
+  peers: 'connection-coin-peers-v1',            // address -> {name, publicKey, nostrPublicKey}
 };
 function load(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
@@ -56,6 +67,12 @@ let demoPeople = load(K.demoPeople) ?? [];      // [{name, wallet, kind}]
 let replyLink = null;                           // acceptance reply to share back
 let pendingRestore = null;                      // { data, row } awaiting password
 let pendingSend = null;                         // { to, name, amount, memo }
+let peers = load(K.peers) ?? {};
+let pendingRequests = load(K.pendingRequests) ?? [];
+let relayClient = null;
+let relayQueue = Promise.resolve();             // serialise relay-driven chain changes
+const orphanBlocks = new Map();                 // hash -> block awaiting its parent
+let scanStream = null;
 
 function loadChain() {
   try {
@@ -85,15 +102,50 @@ function decodePayload(s) {
   } catch { return null; }
 }
 
+
+// Compact connect-link payload (keeps links/QR codes small): the address is
+// derived from the public key, the key travels as its raw EC point (the
+// fixed SPKI header is re-added on receipt), and the transport key is
+// base64url. Old links ({a, p: SPKI, r: hex}) still parse.
+const SPKI_P256_PREFIX = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE';
+const b64url = (bytes) => bytesToB64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+const unb64url = (s) => b64ToBytes(s.replaceAll('-', '+').replaceAll('_', '/'));
+function parseConnectPayload(connect) {
+  try {
+    if (!connect || typeof connect.p !== 'string') return null;
+    let publicKey;
+    if (connect.p.startsWith('MFkw')) publicKey = connect.p;        // old link
+    else {
+      const point = unb64url(connect.p);
+      if (point.length !== 65 || point[0] !== 0x04) return null;
+      publicKey = bytesToB64(new Uint8Array(
+        [...b64ToBytes(SPKI_P256_PREFIX).subarray(0, 26), ...point]));
+    }
+    const address = addressFromPublicKey(publicKey);
+    if (connect.a && connect.a !== address) return null;           // tampered link
+    let nostrPublicKey = null;
+    if (/^[0-9a-f]{64}$/.test(connect.r ?? '')) nostrPublicKey = connect.r;
+    else if (typeof connect.r === 'string') {
+      const raw = unb64url(connect.r);
+      if (raw.length === 32)
+        nostrPublicKey = [...raw].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    return { name: String(connect.n ?? '').slice(0, 30) || null, address, publicKey,
+      nostrPublicKey,
+      inviteNonce: typeof connect.i === 'string' ? connect.i.slice(0, 64) : null };
+  } catch { return null; }
+}
+
 // Capture invite / acceptance / done links, remember them across the
 // create-account and unlock steps, then clean the address bar.
 (function captureLinks() {
   const params = new URLSearchParams(location.search);
   const connect = params.get('connect') ? decodePayload(params.get('connect')) : null;
   const ref = params.get('ref');
-  if (connect && ADDRESS_RE.test(connect.a ?? '') && typeof connect.p === 'string') {
-    save(K.pendingInvite, { name: String(connect.n ?? '').slice(0, 30) || null,
-      address: connect.a, publicKey: connect.p });
+  const invite = parseConnectPayload(connect);
+  if (invite) {
+    save(K.pendingInvite, invite);
+    localStorage.setItem(K.pendingReferrer, invite.address);
   } else if (ref && ADDRESS_RE.test(ref)) {
     // Old-style invite link (address only): we can record who invited them,
     // even though finishing the connection needs the full connect link.
@@ -174,8 +226,10 @@ function render() {
 
   renderInviteBanner();
   renderAcceptBanner();
+  renderRequests();
   renderFounding();
   renderAdvancedStats();
+  updateRelayStatusUI(relayClient?.status());
 
   $('request-btn').disabled = !hasAccount;
   $('send-btn').disabled = !hasAccount;
@@ -185,6 +239,9 @@ function render() {
 
   if (!hasPostQuantumKeys(wallet)) { // older account: upgrade silently
     addPostQuantumKeys(wallet); persistWallet();
+  }
+  if (!transportPublicKeyOf(wallet)) { // v3.3: transport key for relays
+    ensureTransportKey(wallet); persistWallet();
   }
   const balance = chain.balanceOf(wallet.address);
   const credit = chain.creditOf(wallet.address);
@@ -228,6 +285,7 @@ function render() {
   $('wallet-address').textContent = wallet.address;
   $('my-pubkey').textContent = wallet.publicKey;
   $('my-kem-pubkey').textContent = wallet.kemPublicKey;
+  $('my-nostr-pubkey').textContent = wallet.nostrPublicKey ?? '—';
   const tierText = ['open', 'phone-verified ✓', 'ID-verified ✓'][chain.tierOf(wallet.address)];
   $('wallet-meta').textContent =
     `Verification: ${tierText} · weight ${fmt(chain.weightOf(wallet.address))} · ` +
@@ -452,6 +510,10 @@ async function persistWallet() {
   }
 }
 async function afterAccountReady(statusEl, message) {
+  if (wallet && !transportPublicKeyOf(wallet)) {
+    ensureTransportKey(wallet); await persistWallet();
+  }
+  startRelays(); // (re)subscribe addressed to this account
   render();
   if (statusEl && message) { statusEl.className = 'ok'; statusEl.textContent = message; }
   await processPendingDone();
@@ -506,7 +568,7 @@ async function declareReferralIfAny() {
   if (chain.state.referrals.has(wallet.address) || chain.isEstablished(wallet.address)) return;
   try {
     await chain.addReferral(await createSignedReferral(wallet, ref));
-    chain.sealBlock(); saveChain();
+    chain.sealBlock(); saveChain(); publishLatestBlock();
     localStorage.removeItem(K.pendingReferrer);
   } catch { /* already declared or too late — nothing the user must fix */ }
 }
@@ -544,21 +606,31 @@ async function acceptInvite() {
         'so you can finish connecting and start earning.';
       return;
     }
-    // Sign my half now; their tap on the reply link signs theirs. The user
-    // never sees a key, a file, or the word "signature".
+    // Sign my half now and send it automatically through the relays; their
+    // phone finishes the connection by itself. The reply link stays as a
+    // fallback for when either phone is offline. The user never sees a key,
+    // a file, or the word "signature".
     const event = new ConnectionEvent({
       a: wallet.address, b: invite.address,
       publicKeyA: wallet.publicKey, publicKeyB: invite.publicKey,
     });
     await signConnection(event, wallet);
     if (invite.name) { contacts[invite.address] = invite.name; save(K.contacts, contacts); }
+    rememberPeer({ address: invite.address, name: invite.name,
+      publicKey: invite.publicKey, nostrPublicKey: invite.nostrPublicKey });
+    const sent = publishSafe(connectionEnvelope({ wallet, type: 'connect-accept',
+      event, fromName: myName(), toNostrPublicKey: invite.nostrPublicKey,
+      inviteNonce: invite.inviteNonce }));
     replyLink = `${location.origin}${location.pathname}?accept=` +
       encodePayload({ n: myName(), e: event.toJSON() });
     save(K.pendingInvite, null);
-    $('invite-title').textContent = 'Almost done! 🎉';
-    $('invite-text').textContent =
-      `You said yes to ${invite.name || 'your friend'}. Send the reply back and ` +
-      'you will be connected.';
+    $('invite-title').textContent = sent ? 'Done! 🎉' : 'Almost done! 🎉';
+    $('invite-text').textContent = sent
+      ? `You said yes to ${invite.name || 'your friend'} — we've sent it automatically. ` +
+        'You will be connected as soon as their phone next opens the app. ' +
+        'If nothing happens, send the reply link below instead.'
+      : `You said yes to ${invite.name || 'your friend'}. You seem to be offline, ` +
+        'so send the reply back and you will be connected.';
     $('invite-accept').hidden = true;
     $('invite-reply').hidden = false;
     $('invite-banner').hidden = false;
@@ -606,6 +678,9 @@ $('accept-finish').onclick = async () => {
     await signConnection(event, wallet);       // my half, behind the scenes
     await chain.addConnection(event);
     chain.sealBlock(); saveChain();
+    publishSafe(connectionEnvelope({ wallet, type: 'connect-done', event,
+      fromName: myName(), toNostrPublicKey: peers[other]?.nostrPublicKey ?? null }));
+    publishLatestBlock();
     save(K.pendingAccept, null);
     const earned = chain.balanceOf(wallet.address) - before;
     render();
@@ -632,7 +707,7 @@ async function processPendingDone() {
     if (chain.connectionsOf(wallet.address).includes(other)) return;
     const before = chain.balanceOf(wallet.address);
     await chain.addConnection(event);
-    chain.sealBlock(); saveChain(); render();
+    chain.sealBlock(); saveChain(); publishLatestBlock(); render();
     const earned = chain.balanceOf(wallet.address) - before;
     $('home-status').className = 'ok';
     $('home-status').textContent = earned > 0
@@ -642,20 +717,323 @@ async function processPendingDone() {
 }
 
 function myConnectLink() {
+  // Each link/QR carries a one-time invite code. When a friend accepts, my
+  // phone recognises the code and finishes connecting automatically; an
+  // acceptance without a live code becomes a prompt I approve myself.
+  const nonce = [...crypto.getRandomValues(new Uint8Array(8))]
+    .map((b) => b.toString(16).padStart(2, '0')).join('');
+  const issued = (load(K.issuedInvites) ?? []).slice(-49);
+  issued.push({ nonce, used: false, at: Date.now() });
+  save(K.issuedInvites, issued);
+  const point = b64ToBytes(wallet.publicKey).subarray(26); // raw EC point
+  const transport = transportPublicKeyOf(wallet);
   return `${location.origin}${location.pathname}?connect=` +
-    encodePayload({ n: myName(), a: wallet.address, p: wallet.publicKey }) +
-    `&ref=${wallet.address}`;
+    encodePayload({ n: myName(), p: b64url(point),
+      r: transport ? b64url(Uint8Array.from(
+        transport.match(/../g).map((h) => parseInt(h, 16)))) : null,
+      i: nonce });
 }
 $('share-link').onclick = () => shareLink(myConnectLink(),
   `${myName()} wants to connect with you on Connection Coin — tap Yes and you both earn towards a coin.`,
   $('share-status'));
 $('copy-link').onclick = async () => {
+  const link = myConnectLink();
   try {
-    await navigator.clipboard.writeText(myConnectLink());
+    await navigator.clipboard.writeText(link);
     $('share-status').className = 'ok';
     $('share-status').textContent = 'Your link is copied ✓ Paste it into WhatsApp or a message.';
-  } catch { $('share-status').textContent = `Copy your link: ${myConnectLink()}`; }
+  } catch { $('share-status').textContent = `Copy your link: ${link}`; }
 };
+$('show-qr').onclick = () => {
+  const wrap = $('qr-wrap');
+  wrap.hidden = !wrap.hidden;
+  if (!wrap.hidden) drawQr($('qr-canvas'), myConnectLink());
+};
+// Camera scanning uses the browser's built-in QR reader where available
+// (Chrome on Android); elsewhere the button stays hidden and links work.
+if ('BarcodeDetector' in window && navigator.mediaDevices?.getUserMedia)
+  $('scan-qr').hidden = false;
+$('scan-qr').onclick = async () => {
+  const status = $('share-status');
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia(
+      { video: { facingMode: 'environment' } });
+    const video = $('scan-video');
+    video.srcObject = scanStream;
+    $('scan-wrap').hidden = false;
+    await video.play();
+    const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+    const tick = async () => {
+      if (!scanStream) return;
+      try {
+        const codes = await detector.detect(video);
+        const value = codes[0]?.rawValue;
+        if (value && handleScannedLink(value)) return;
+      } catch { /* keep scanning */ }
+      requestAnimationFrame(tick);
+    };
+    tick();
+  } catch {
+    status.className = 'err';
+    status.textContent = 'Camera could not open. Ask your friend to send their link instead.';
+  }
+};
+function stopScan() {
+  scanStream?.getTracks().forEach((t) => t.stop());
+  scanStream = null;
+  $('scan-wrap').hidden = true;
+}
+$('scan-stop').onclick = stopScan;
+function handleScannedLink(value) {
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  const invite = parseConnectPayload(url.searchParams.get('connect')
+    ? decodePayload(url.searchParams.get('connect')) : null);
+  if (!invite) return false;
+  stopScan();
+  save(K.pendingInvite, invite);
+  localStorage.setItem(K.pendingReferrer, invite.address);
+  render();
+  $('invite-banner').scrollIntoView({ behavior: 'smooth' });
+  return true;
+}
+
+// --- serverless transport: public relays, no Connection Coin server ---
+// Signed requests/acceptances/blocks travel through free Nostr relays.
+// Relays are untrusted couriers; protocol signatures + replay validation
+// decide truth here. Offline is fine: publishing queues, links/QR work,
+// and everything syncs when the app next opens.
+const relayList = () => {
+  const custom = load(K.relays);
+  return Array.isArray(custom) && custom.filter(isRelayUrl).length
+    ? custom.filter(isRelayUrl) : DEFAULT_RELAYS;
+};
+function updateRelayStatusUI(status) {
+  const el = $('relay-status');
+  if (!el) return;
+  const connected = status?.connected ?? 0;
+  el.className = 'relay-status' + (connected ? ' on' : '');
+  el.textContent = connected
+    ? '● Connected ✓ — friends can reach you automatically'
+    : '○ Offline — will sync later. Your link and QR code still work.';
+  const detail = $('relay-detail');
+  if (detail) detail.textContent = status
+    ? `Relays: ${status.connected}/${status.total} connected` +
+      (status.queued ? ` · ${status.queued} message(s) waiting to send` : '') +
+      (status.dropped ? ` · ${status.dropped} invalid/duplicate message(s) ignored` : '')
+    : 'Relays: not started yet.';
+}
+function startRelays() {
+  relayClient?.close();
+  relayClient = new RelayClient({
+    relays: relayList(),
+    onStatus: updateRelayStatusUI,
+    onEvent: (envelope, nostrEvent) => {
+      relayQueue = relayQueue
+        .then(() => handleRelayEnvelope(envelope, nostrEvent))
+        .catch(() => { /* one bad message must not stop sync */ });
+    },
+  });
+  const filters = [{ kinds: [RELAY_KIND], '#t': ['connection-coin'], limit: 200 }];
+  const me = transportPublicKeyOf(wallet);
+  if (me) filters.unshift({ kinds: [RELAY_KIND], '#p': [me], limit: 100 });
+  relayClient.subscribe(filters);
+  relayClient.connect();
+  updateRelayStatusUI(relayClient.status());
+}
+function publishSafe(nostrEvent) {
+  try { return relayClient?.publish(nostrEvent) ?? 0; } catch { return 0; }
+}
+const demoAddresses = () => new Set([
+  ...demoPeople.map((p) => p.wallet.address),
+  ...(demoAttestor ? [demoAttestor.address] : []),
+]);
+/** Publish the latest sealed block, unless it is practice-only (practice
+ *  people/attestations are local to this phone and must not pollute the
+ *  shared record other phones merge). */
+function publishLatestBlock() {
+  if (!wallet) return 0;
+  const block = chain.latestBlock;
+  const demo = demoAddresses();
+  const touchesDemo =
+    block.connections.some((c) => demo.has(c.a) || demo.has(c.b)) ||
+    block.attestations.some((a) => demo.has(a.address) || demo.has(a.attestor)) ||
+    block.transactions.some((t) => demo.has(t.from) || demo.has(t.to));
+  if (touchesDemo || block.index === 0) return 0;
+  return publishSafe(blockEnvelope({ wallet, block }));
+}
+function rememberPeer(from) {
+  if (!from?.address || !ADDRESS_RE.test(from.address)) return;
+  peers[from.address] = { name: from.name ?? peers[from.address]?.name ?? null,
+    publicKey: from.publicKey ?? peers[from.address]?.publicKey ?? null,
+    nostrPublicKey: from.nostrPublicKey ?? peers[from.address]?.nostrPublicKey ?? null };
+  save(K.peers, peers);
+  if (from.name) { contacts[from.address] = String(from.name).slice(0, 30); save(K.contacts, contacts); }
+}
+function notifyHome(message) {
+  render();
+  $('home-status').className = 'ok';
+  $('home-status').textContent = message;
+}
+
+/** Complete a connection I am party to: countersign if needed, seal,
+ *  publish the finished connection + block so the other phone syncs. */
+async function completeConnection(event, from) {
+  const other = event.a === wallet.address ? event.b : event.a;
+  const before = chain.balanceOf(wallet.address);
+  const mine = event.a === wallet.address ? event.signatureA : event.signatureB;
+  if (!mine) await signConnection(event, wallet);
+  await chain.addConnection(event);
+  chain.sealBlock(); saveChain();
+  publishSafe(connectionEnvelope({ wallet, type: 'connect-done', event,
+    fromName: myName(), toNostrPublicKey: from?.nostrPublicKey ?? peers[other]?.nostrPublicKey ?? null }));
+  publishLatestBlock();
+  const earned = chain.balanceOf(wallet.address) - before;
+  const who = from?.name || nameOf(other);
+  notifyHome(earned > 0
+    ? `🤝 Connected with ${who} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
+    : `🤝 Connected with ${who}! Keep connecting to earn your first coin.`);
+  return earned;
+}
+
+async function handleRelayEnvelope(envelope, nostrEvent) {
+  const { type, payload } = envelope;
+  if (type === 'block') return handleRemoteBlock(payload.block);
+  if (!wallet) return; // requests wait on relays until an account exists
+  const from = payload.from;
+  if (!from?.address || from.address === wallet.address) return;
+  const { valid, signedBy, event } = await verifyConnectionSignatures(payload.event);
+  if (!valid || !event) return;                       // forged: ignore silently
+  if (!signedBy.includes(from.address)) return;       // sender must have signed
+  if (event.a !== wallet.address && event.b !== wallet.address) return; // not for me
+  rememberPeer(from);
+  const other = event.a === wallet.address ? event.b : event.a;
+  if (chain.connectionsOf(wallet.address).includes(other)) return; // already connected
+
+  if (type === 'connect-done') {
+    if (signedBy.length !== 2) return;
+    const before = chain.balanceOf(wallet.address);
+    await chain.addConnection(event);
+    chain.sealBlock(); saveChain(); publishLatestBlock();
+    const earned = chain.balanceOf(wallet.address) - before;
+    notifyHome(earned > 0
+      ? `🤝 You are now connected with ${from.name || nameOf(other)} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
+      : `🤝 You are now connected with ${from.name || nameOf(other)}!`);
+    return;
+  }
+  if (type === 'connect-accept') {
+    // Auto-complete ONLY for an invite I actually issued (nonce in my link/
+    // QR, unused). Anyone else asking becomes a prompt I approve with a tap
+    // — so nobody can drain founding spots by "accepting" an invite that
+    // was never sent.
+    const issued = load(K.issuedInvites) ?? [];
+    const match = issued.find((i) => i.nonce === payload.inviteNonce && !i.used);
+    if (match && payload.inviteNonce) {
+      match.used = true; save(K.issuedInvites, issued);
+      await completeConnection(event, from);
+      return;
+    }
+  }
+  // connect-request, or an accept without a live invite: ask the human.
+  const incoming = { pairKey: event.pairKey, fromAddress: from.address,
+    from, event: event.toJSON(), receivedAt: Date.now(),
+    nostrEventId: nostrEvent.id };
+  pendingRequests = pendingRequests.filter(
+    (p) => Date.now() - p.receivedAt <= 7 * 24 * 3600 * 1000);
+  if (shouldPromptRequest(pendingRequests, incoming)) {
+    pendingRequests.push(incoming);
+    save(K.pendingRequests, pendingRequests);
+    render();
+  }
+}
+
+async function handleRemoteBlock(blockJson) {
+  if (!blockJson) return;
+  const result = await mergeRemoteBlock(chain, blockJson);
+  if (result.status === 'merged') {
+    orphanBlocks.delete(result.block.hash);
+    prunePending(chain); saveChain(); render();
+    for (const orphan of [...orphanBlocks.values()])
+      await handleRemoteBlock(orphan.toJSON());
+  } else if (result.status === 'orphan') {
+    if (orphanBlocks.size < 50 && !orphanBlocks.has(result.block.hash)) {
+      orphanBlocks.set(result.block.hash, result.block);
+      // Parent may never arrive (e.g. sender practised first, so ancestry
+      // differs). After a grace period, re-queue the signed items that
+      // involve me so my graph still converges.
+      setTimeout(() => {
+        if (orphanBlocks.delete(result.block.hash))
+          relayQueue = relayQueue.then(() => requeueMyItems(result.block)).catch(() => {});
+      }, 15_000);
+    }
+  } else if (result.status === 'fork') {
+    await requeueMyItems(result.block);
+  }
+  // 'duplicate' / 'invalid': nothing to do — invalid means forged, rejected.
+}
+
+/** From a fork/orphan block, adopt the signed items that involve me
+ *  (connections, referrals, transfers). Each is signature- and
+ *  balance-checked by the protocol before sealing. */
+async function requeueMyItems(block) {
+  if (!wallet || !block) return;
+  let added = 0;
+  for (const conn of block.connections) {
+    if (conn.a !== wallet.address && conn.b !== wallet.address) continue;
+    if (chain.connectionsOf(wallet.address).includes(
+          conn.a === wallet.address ? conn.b : conn.a)) continue;
+    try { await chain.addConnection(conn); added++; } catch { /* duplicate/forged */ }
+  }
+  for (const ref of block.referrals ?? []) {
+    if (ref.invitee !== wallet.address && ref.referrer !== wallet.address) continue;
+    try { await chain.addReferral(ref); added++; } catch { /* already declared */ }
+  }
+  for (const tx of block.transactions) {
+    if (tx.type !== 'transfer') continue;
+    if (tx.from !== wallet.address && tx.to !== wallet.address) continue;
+    try { await chain.addTransaction(tx); added++; } catch { /* double-spend/forged */ }
+  }
+  if (added) {
+    chain.sealBlock(); saveChain(); publishLatestBlock(); render();
+  }
+}
+
+function renderRequests() {
+  const card = $('requests-card');
+  if (!card) return;
+  const live = wallet ? pendingRequests.filter((p) =>
+    !chain.connectionsOf(wallet.address).includes(p.fromAddress)) : [];
+  card.hidden = live.length === 0;
+  $('requests-list').innerHTML = live.map((p, i) => `
+    <div class="request-row">
+      <p><strong>${esc(p.from?.name || nameOf(p.fromAddress))}</strong> wants to connect
+         with you. Connecting is free, and you both move closer to earning a coin.</p>
+      <button class="primary huge" data-request-accept="${i}">✅ Yes, connect</button>
+      <button class="ghost big-btn" data-request-ignore="${i}">Not now</button>
+    </div>`).join('');
+  $('requests-list').querySelectorAll('[data-request-accept]').forEach((btn) => {
+    btn.onclick = () => acceptRequest(live[Number(btn.dataset.requestAccept)]);
+  });
+  $('requests-list').querySelectorAll('[data-request-ignore]').forEach((btn) => {
+    btn.onclick = () => {
+      const target = live[Number(btn.dataset.requestIgnore)];
+      pendingRequests = pendingRequests.filter((p) => p.pairKey !== target.pairKey);
+      save(K.pendingRequests, pendingRequests); render();
+    };
+  });
+}
+async function acceptRequest(request) {
+  const status = $('requests-status');
+  try {
+    const { valid, event } = await verifyConnectionSignatures(request.event);
+    if (!valid || !event) throw new Error('That request could not be verified.');
+    pendingRequests = pendingRequests.filter((p) => p.pairKey !== request.pairKey);
+    save(K.pendingRequests, pendingRequests);
+    await completeConnection(event, request.from);
+  } catch (err) {
+    status.className = 'err'; status.textContent = friendlyError(err);
+  }
+}
 
 // --- practice people (simulated, clearly labelled) ---
 async function seedDemo() {
@@ -756,7 +1134,7 @@ $('send-yes').onclick = async () => {
     const tx = await createSignedTransaction(
       wallet, pendingSend.to, pendingSend.amount, { memo: pendingSend.memo });
     await chain.addTransaction(tx);
-    chain.sealBlock(); saveChain();
+    chain.sealBlock(); saveChain(); publishLatestBlock();
     status.className = 'ok';
     status.textContent = `✅ Sent ${fmt(pendingSend.amount, 6)} coin(s) to ${pendingSend.name}.`;
     pendingSend = null;
@@ -865,6 +1243,29 @@ $('set-password-btn').onclick = async () => {
   status.textContent = '🔒 Done. Next time, this phone will ask for your password. Do not forget it!';
 };
 
+// --- relay settings (Advanced) ---
+$('relay-list').value = relayList().join('\n');
+$('relay-save').onclick = () => {
+  const list = $('relay-list').value.split('\n').map((s) => s.trim()).filter(Boolean);
+  const status = $('relay-save-status');
+  if (!list.length || !list.every(isRelayUrl)) {
+    status.className = 'err';
+    status.textContent = 'Each relay must be a wss:// address, one per line.';
+    return;
+  }
+  save(K.relays, list);
+  startRelays();
+  status.className = 'ok';
+  status.textContent = `Saved ✓ Connecting to ${list.length} relay(s)…`;
+};
+$('relay-reset').onclick = () => {
+  save(K.relays, null);
+  $('relay-list').value = DEFAULT_RELAYS.join('\n');
+  startRelays();
+  $('relay-save-status').className = 'ok';
+  $('relay-save-status').textContent = 'Default relays restored ✓';
+};
+
 // --- advanced tools (unchanged behaviour, technical words allowed here) ---
 $('copy-address').onclick = () => navigator.clipboard?.writeText(wallet.address);
 $('export-wallet').onclick = () => download('connection-coin-wallet.json', wallet);
@@ -894,6 +1295,26 @@ $('request-form').onsubmit = async (e) => {
     status.textContent = 'Request signed ✓ Send the file to them; they open it here to countersign.';
   } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
 };
+$('request-relay-btn').onclick = async () => {
+  const status = $('connect-status');
+  try {
+    if (!wallet) throw new Error('Create your account first');
+    const peerNostr = $('peer-nostr-pubkey').value.trim();
+    if (!/^[0-9a-f]{64}$/.test(peerNostr))
+      throw new Error('Their transport public key (64 hex) is needed for automatic delivery — it is in their connect link/QR, or use the JSON file.');
+    const event = new ConnectionEvent({
+      a: wallet.address, b: $('peer-address').value.trim(),
+      publicKeyA: wallet.publicKey, publicKeyB: $('peer-pubkey').value.trim(),
+    });
+    await signConnection(event, wallet);
+    const sent = publishSafe(connectionEnvelope({ wallet, type: 'connect-request',
+      event, fromName: myName(), toNostrPublicKey: peerNostr }));
+    status.className = 'ok';
+    status.textContent = sent
+      ? 'Request sent via relays ✓ They approve with one tap; you connect automatically.'
+      : 'You are offline — the request is queued and will send when you reconnect.';
+  } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
+};
 $('import-request').onchange = async (e) => {
   const status = $('connect-status');
   try {
@@ -901,7 +1322,7 @@ $('import-request').onchange = async (e) => {
     const event = ConnectionEvent.fromJSON(JSON.parse(await e.target.files[0].text()));
     await signConnection(event, wallet);
     await chain.addConnection(event);
-    chain.sealBlock(); saveChain(); render();
+    chain.sealBlock(); saveChain(); publishLatestBlock(); render();
     status.className = 'ok';
     status.textContent = 'Connection confirmed ✓';
   } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
@@ -950,7 +1371,7 @@ $('tier2').onclick = () => practiceTier(2);
 $('seal').onclick = () => {
   try {
     const block = chain.sealBlock();
-    saveChain(); render();
+    saveChain(); publishLatestBlock(); render();
     $('seal-status').textContent = `Block #${block.index} sealed. Sealing pays nothing — connections earn.`;
   } catch (err) { $('seal-status').textContent = friendlyError(err); }
 };
@@ -962,7 +1383,7 @@ $('send-address-form').onsubmit = async (e) => {
       wallet, $('recipient').value.trim(), Number($('amount').value),
       { memo: $('memo').value.trim() });
     await chain.addTransaction(tx);
-    chain.sealBlock(); saveChain(); render();
+    chain.sealBlock(); saveChain(); publishLatestBlock(); render();
     status.className = 'ok';
     status.textContent = 'Sent and confirmed ✓';
     e.target.reset();
@@ -1014,5 +1435,6 @@ $('reset-chain').onclick = () => {
   }
 };
 
+startRelays();
 render();
 if (wallet) processPendingDone();
