@@ -1,6 +1,6 @@
 {
   "author": "Edward Siringi",
-  "description": "Proof-of-Connection: mining is forming proven human connections. 4 established connections mint 1 coin; difficulty adjusts with demand. Educational, zero dependencies.",
+  "description": "Proof-of-Connection: mining is forming proven human connections. 4 established connections mint 1 coin; difficulty adjusts with demand. Founding Programme + post-quantum hybrid crypto. Educational, zero npm dependencies.",
   "engines": {
     "node": ">=18"
   },
@@ -11,7 +11,11 @@
     "sybil-resistance",
     "ecdsa",
     "pwa",
-    "education"
+    "education",
+    "post-quantum",
+    "ml-kem",
+    "ml-dsa",
+    "founding-programme"
   ],
   "license": "MIT",
   "main": "src/blockchain.js",
@@ -21,5 +25,5 @@
     "test": "node --test tests/blockchain.test.js"
   },
   "type": "module",
-  "version": "3.0.0"
+  "version": "3.1.0"
 }

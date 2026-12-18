@@ -1,6 +1,6 @@
 // Connection Coin service worker — caches the real app shell (relative paths,
 // so it works on GitHub Pages project subpaths) for offline use.
-const CACHE_NAME = 'connection-coin-v3';
+const CACHE_NAME = 'connection-coin-v3-1';
 const ASSETS = [
   './',
   './index.html',
@@ -10,6 +10,13 @@ const ASSETS = [
   './src/blockchain.js',
   './src/crypto.js',
   './src/network.js',
+  './src/vendor/noble-post-quantum/ml-kem.js',
+  './src/vendor/noble-post-quantum/ml-dsa.js',
+  './src/vendor/noble-post-quantum/utils.js',
+  './src/vendor/noble-hashes/sha3.js',
+  './src/vendor/noble-hashes/utils.js',
+  './src/vendor/noble-hashes/_md.js',
+  './src/vendor/noble-hashes/_u64.js',
   './icons/icon-192.png',
   './icons/icon-512.png',
 ];

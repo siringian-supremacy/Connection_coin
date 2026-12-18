@@ -2,7 +2,7 @@
 
 **Proof-of-Connection: mining is forming proven human connections.**
 
-*Edward Siringi · v3, December 2026 · Educational project, not real money.*
+*Edward Siringi · v3.1, December 2026 · Educational project, not real money.*
 
 ## 1. The idea
 
@@ -115,7 +115,72 @@ genesis is minted by connections. The allocation exists to bootstrap
 liquidity, incentives and development; it is disclosed here and in the
 genesis block itself rather than hidden.
 
-## 6. Tiered optional KYC
+## 6. Founding Programme and referrals (v3.1)
+
+Early people should be rewarded for taking the risk of joining first — but
+**without rigging the rules**. We explicitly considered and rejected making
+the founder wallet permanently the strongest by decree: a coin whose fairness
+rules exempt its founder is not fair, and hidden privilege is what kills
+projects when discovered. Instead:
+
+- **The founder is the network root hub.** Their weight is natural graph
+  position (everyone initially connects through them) plus the transparent
+  genesis allocation. The same weight formula and the same 4-credit cap apply
+  to the founder as to any celebrity. A regression test asserts this.
+- **Founding Connector badges.** The first **100** people to connect directly
+  to the founder receive a permanent, numbered on-chain badge (#1–100) and a
+  **5 CC bonus**. The next 900 (to #1000) receive a tier-2 badge and **1 CC**.
+  Order is chain order, recomputed during replay validation.
+- **Bonuses are paid, not minted.** They are protocol-enforced transfers
+  *from* the founder allocation (total pool 100×5 + 900×1 = **1,400 CC**).
+  Supply does not inflate; the founder is spending their own allocation to
+  grow the network, in the open. A forged, duplicated, inflated, or
+  out-of-order bonus fails validation exactly like a forged mint — nobody,
+  including the founder, can pay a bonus the rules don't allow, and the
+  101st person cannot be paid the tier-1 amount.
+- **Difficulty is the early-adopter advantage.** 4 connections mint a coin
+  now; demand only raises that. Joining early is literally cheaper, and
+  early nodes accumulate weight that latecomers must connect *to*.
+- **Referral credit.** An invitee may sign a one-time declaration of who
+  invited them (via `?ref=<address>` invite links), before becoming
+  established. The inviter earns **0.5 minting credit** only when the invitee
+  actually becomes established — never on signup. Inviting bots or alts pays
+  nothing, self-referral and duplicate/late declarations are rejected, and
+  payout is recomputed during replay.
+
+## 7. Post-quantum hybrid cryptography (v3.1)
+
+A connection graph is a long-lived asset: signatures made today should still
+be trustworthy if a cryptographically relevant quantum computer arrives.
+Classical ECDSA would fall to Shor's algorithm, so v3.1 is **hybrid**:
+
+- **Signatures: ECDSA P-256 AND ML-DSA-65 (FIPS 204).** New (v2) connection
+  events, transfers and referral declarations carry both signatures over the
+  same payload, with both ML-DSA public keys bound into the signed payload.
+  **Both must verify** — security holds if either scheme holds. Tampering
+  with either half fails (regression-tested).
+- **Encryption: ML-KEM-768 (FIPS 203) + AES-256-GCM.** Connection requests /
+  private payloads can be encrypted to a recipient's ML-KEM public key;
+  only their secret key can decapsulate the shared secret that keys the
+  AES-GCM cipher. Wrong key or tampered ciphertext fails authentication.
+- **Keystore: AES-256-GCM + PBKDF2-HMAC-SHA256 (600,000 iterations).**
+  Wallet export can be password-encrypted; wrong password fails cleanly.
+  Argon2id would be preferable for password derivation but requires a heavy
+  pure-JS implementation; PBKDF2 at OWASP-recommended iteration counts is
+  the documented trade-off for a zero-build browser app.
+- **Hashing: SHA-256 retained.** A 256-bit hash retains ~128-bit security
+  against Grover's algorithm; chain hashing and address derivation are
+  unchanged, so addresses and the founder allocation are untouched.
+- **No home-rolled lattice crypto.** Primitives are vendored
+  [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum)
+  0.8.0 + @noble/hashes 2.5.0 (MIT, see `src/vendor/README.md`), auditable
+  and ACVP/wycheproof-tested. Honest caveat: self-audited, no dedicated
+  independent audit yet, not a FIPS-validated module.
+- **Backward compatibility.** v1 (ECDSA-only) events from v3 chains remain
+  valid; new wallets produce v2 hybrid events. A production network should
+  announce a sunset height after which v1 is rejected.
+
+## 8. Tiered optional KYC
 
 Identity proof is the strongest Sybil defence, but hard KYC would exclude
 exactly the people a connection coin should empower (many people lack
@@ -137,7 +202,7 @@ educational build the demo attestor is a local wallet, clearly labelled.
 The principle: **the more provably real the human, the more their connection
 is worth** — without locking anyone out.
 
-## 7. Security: red-team attacks and defences
+## 9. Security: red-team attacks and defences
 
 We attacked the system ourselves. Each attack below has a defence in code
 and a regression test in `tests/blockchain.test.js`.
@@ -163,6 +228,10 @@ and a regression test in `tests/blockchain.test.js`.
 | **Double-mint same connection in two blocks** | Pair uniqueness in pending pool and in replay | Rejected |
 | **Double-spend / overspend** | Available-balance guard incl. pending pool; replay balance check | Rejected |
 | **Weight via wealth** (buy coins to look important) | Weight comes only from graph + tier, never balance | No effect |
+| **Forged / double founding bonus** (pay myself 5 CC, or pay #101 the tier-1 amount) | Bonuses recomputed exactly in replay: person, amount, founding connection, from founder, once ever; manual submission refused | Caught |
+| **Referral farming** (invite bots/alts, self-refer, claim established people) | Credit only when invitee becomes established; self/duplicate/late declarations rejected; bots never establish | Pays 0 |
+| **Quantum forgery of signatures** (future Shor attack on ECDSA) | Hybrid ECDSA + ML-DSA-65, both must verify; ML-DSA keys bound into signed payload | Holds if either scheme holds |
+| **Stripping the PQ signature** (downgrade a v2 event to ECDSA-only) | v2 shape requires ML-DSA keys + signatures from both parties | Rejected |
 
 ### Residual risks (honest limits)
 
@@ -187,7 +256,7 @@ and a regression test in `tests/blockchain.test.js`.
   production deployment needs a reputable KYC provider and attestor-key
   governance.
 
-## 8. Roadmap
+## 10. Roadmap
 
 1. Peer-to-peer sync (the gossip model in `src/network.js` is the seed).
 2. Private connections (ZK proofs), connection requests over QR/NFC for
@@ -197,7 +266,7 @@ and a regression test in `tests/blockchain.test.js`.
    vouching stakes that are slashed if a vouched cluster is flagged.
 5. Mobile wallet; M-Pesa on/off-ramp exploration for Kenyan users.
 
-## 9. Disclaimer
+## 11. Disclaimer
 
 Educational project. Connection Coin is not real money, has no monetary
 value, and nothing here is financial advice. The founder allocation and all

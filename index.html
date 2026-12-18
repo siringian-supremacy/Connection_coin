@@ -24,6 +24,24 @@
   </header>
 
   <main>
+    <section class="card founding" id="founding-card">
+      <h2>🏅 Founding Programme — difficulty is lowest now, it only rises</h2>
+      <p>The first <strong>100 people</strong> to connect directly to the founder earn a permanent
+         numbered <strong>Founding Connector badge</strong> + <strong>5 CC bonus</strong> paid from the
+         founder allocation (not minted). The next 900 earn a tier-2 badge + 1 CC.
+         The founder is the network root hub — <strong>no rigged weight</strong>: their strength is
+         natural graph position + the transparent 1,000,000 CC genesis allocation.</p>
+      <p class="balance"><span id="founding-spots">100</span><small> / 100 tier-1 founding spots remaining</small></p>
+      <p id="founding-note" class="hint"></p>
+      <div class="row">
+        <button id="copy-invite" class="ghost" disabled>Copy my invite link</button>
+        <button id="declare-referral" class="ghost" hidden>Declare my referrer</button>
+        <span id="invite-status" role="status"></span>
+      </div>
+      <p class="hint">Invite link: when someone you invited becomes <em>established</em> (not just
+         signs up), you earn <strong>0.5 minting credit</strong>. Inviting bots pays nothing.</p>
+    </section>
+
     <section class="stats" aria-label="Network statistics">
       <div><span id="stat-difficulty">–</span><label>Connections per coin (difficulty)</label></div>
       <div><span id="stat-supply">–</span><label>Total supply (CC)</label></div>
@@ -52,6 +70,12 @@
           <button id="export-wallet" class="ghost">Export wallet JSON</button>
           <button id="forget-wallet" class="ghost danger">Forget wallet</button>
         </div>
+        <div class="row">
+          <button id="export-keystore" class="ghost">Export encrypted keystore</button>
+          <label class="file-btn">Import keystore <input type="file" id="import-keystore" accept="application/json" hidden /></label>
+        </div>
+        <p class="hint">Hybrid wallet: ECDSA + ML-DSA-65 (post-quantum) signing keys, ML-KEM-768
+           encryption keys. Keystore = AES-256-GCM + PBKDF2 (600k iterations).</p>
         <p class="warn">⚠️ Educational only: your private key is stored in this browser's localStorage. Never use it for real money.</p>
       </div>
     </section>
@@ -89,6 +113,18 @@
         <span id="connect-status" role="status"></span>
       </div>
       <p class="hint">Your public key (share it so people can request you):<br /><code id="my-pubkey">—</code></p>
+      <p class="hint">Your ML-KEM public key (share it so people can send you
+         <strong>post-quantum encrypted</strong> requests):<br /><code id="my-kem-pubkey">—</code></p>
+      <h3>🔐 Encrypted request (ML-KEM-768)</h3>
+      <form id="encrypt-form">
+        <label>Their ML-KEM public key (base64) <input type="text" id="peer-kem-pubkey" placeholder="MIIB…" autocomplete="off" /></label>
+        <label>Message <input type="text" id="encrypt-msg" placeholder="Hi, let's connect…" maxlength="500" /></label>
+        <button type="submit" class="ghost">Encrypt &amp; download</button>
+      </form>
+      <div class="row">
+        <label class="file-btn">Decrypt encrypted request <input type="file" id="decrypt-request" accept="application/json" hidden /></label>
+        <span id="crypto-status" role="status"></span>
+      </div>
     </section>
 
     <section class="card">
@@ -152,7 +188,7 @@
   </main>
 
   <footer>
-    <p>Connection Coin is an educational project by Edward Siringi (est. April 2025; Proof-of-Connection v3, Dec 2026).
+    <p>Connection Coin is an educational project by Edward Siringi (est. April 2025; Proof-of-Connection v3.1, Dec 2026).
        It is <strong>not</strong> real money and has no monetary value. MIT licensed —
        <a href="https://github.com/siringian-supremacy/Connection_coin">source on GitHub</a>.</p>
   </footer>

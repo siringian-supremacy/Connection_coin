@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/siringian-supremacy/Connection_coin/actions/workflows/ci.yml/badge.svg)](https://github.com/siringian-supremacy/Connection_coin/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-![Zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+![Zero npm dependencies](https://img.shields.io/badge/npm_dependencies-0-brightgreen)
 
 ▶️ **Live demo:** https://siringian-supremacy.github.io/Connection_coin/
 
@@ -43,6 +43,19 @@ connecting to a fresh alt account or a bot is worth **nothing**.
 6. **Founder allocation.** Genesis transparently seeds **1,000,000 CC** to the
    founder wallet `CC19c09fe83308d896ff1818d225510b531d0fefe2`. Every coin
    after genesis is minted by connections. See [WHITEPAPER.md](./WHITEPAPER.md).
+7. **Founding Programme (v3.1).** First 100 direct connections to the founder
+   earn a numbered Founding Connector badge + **5 CC bonus paid from the
+   founder allocation** (next 900: badge + 1 CC; pool 1,400 CC, never minted).
+   **No rigged founder weight** — the founder is root hub by graph position
+   only, same formula and cap as everyone. Invite links (`?ref=`) earn the
+   inviter 0.5 credit when the invitee becomes established — inviting bots
+   pays nothing. Difficulty is lowest now and only rises.
+8. **Post-quantum hybrid crypto (v3.1).** New events are signed with
+   **ECDSA + ML-DSA-65 (FIPS 204)** — both must verify. Requests can be
+   encrypted with **ML-KEM-768 (FIPS 203) + AES-256-GCM**; wallet export can
+   be password-encrypted (AES-256-GCM + PBKDF2 600k). Primitives are vendored
+   [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum)
+   (MIT, `src/vendor/`) — no home-rolled lattice crypto, no npm dependencies.
 
 Blocks are sealed with light proof-of-work purely as tamper-evidence.
 **Sealing pays nothing** — there is no mining reward. Validation replays the
@@ -62,7 +75,7 @@ Run locally:
 git clone https://github.com/siringian-supremacy/Connection_coin.git
 cd Connection_coin
 npm start          # http://localhost:8000 (any static server works)
-npm test           # 30 tests, node:test, zero dependencies
+npm test           # 41 tests, node:test, zero npm dependencies
 ```
 
 ## Architecture
@@ -82,10 +95,11 @@ flowchart LR
 | File | What it does |
 |---|---|
 | `src/blockchain.js` | Proof-of-Connection core: connection events, graph weight, established rule, difficulty adjustment, tier attestations, mint replay validation |
-| `src/crypto.js` | Pure-JS SHA-256 + WebCrypto ECDSA wallets/sign/verify (zero deps) |
+| `src/crypto.js` | Pure-JS SHA-256, WebCrypto ECDSA, hybrid ML-DSA signing, ML-KEM encryption, encrypted keystore |
+| `src/vendor/` | Vendored @noble/post-quantum + @noble/hashes (MIT) — see `src/vendor/README.md` |
 | `src/network.js` | Peer gossip model (each peer connects to ≤4 others) |
 | `src/app.js` | UI: graph centrepiece, connect flow, demo community, mint history |
-| `tests/blockchain.test.js` | 30 tests incl. red-team regression suite |
+| `tests/blockchain.test.js` | 41 tests incl. red-team regression suite |
 | `WHITEPAPER.md` | Concept, formulas, Sybil analysis, attacks & defences, honest limits |
 
 ## Security
@@ -106,6 +120,10 @@ risks are documented honestly in
 - **Dec 2026** — v3: **Proof-of-Connection**. The original idea, implemented
   faithfully: connections are the mining action, 4 is the baseline, demand
   adjusts it, weight prices social capital, KYC is tiered and optional.
+- **Dec 2026** — v3.1: **Founding Programme** (badges + bonuses from the
+  founder allocation, referral credit, explicitly no rigged founder weight)
+  and **post-quantum hybrid crypto** (ML-DSA-65 + ML-KEM-768, encrypted
+  keystore).
 
 ## ⚠️ Disclaimer
 

@@ -1,5 +1,36 @@
 # Changelog
 
+## v3.1.0 — December 2026 (Founding Programme + post-quantum hybrid crypto)
+
+### Added
+- **Founding Programme**: first 100 direct connections to the founder earn a
+  permanent numbered Founding Connector badge (#1–100) + 5 CC bonus; next 900
+  earn tier-2 badge + 1 CC. Bonuses are protocol-enforced transfers **from**
+  the founder allocation (pool 1,400 CC), never minted, recomputed exactly in
+  replay validation — forged/double/out-of-order bonuses fail. **No rigged
+  founder weight**: founder is root hub by graph position only, same weight
+  formula and credit cap as everyone (regression-tested).
+- **Referral credit**: invite links (`?ref=<address>`); invitee signs a
+  one-time declaration before becoming established; inviter earns 0.5 credit
+  only when the invitee actually establishes. Self/duplicate/late referrals
+  rejected; inviting bots pays nothing.
+- **Post-quantum hybrid signatures**: new (v2) connections, transfers and
+  referrals are signed ECDSA P-256 **and** ML-DSA-65 (FIPS 204); both must
+  verify. v1 ECDSA-only events from v3 chains remain valid.
+- **ML-KEM-768 encryption** (FIPS 203) + AES-256-GCM for connection
+  requests/private payloads, with UI encrypt/decrypt demo.
+- **Encrypted keystore**: AES-256-GCM + PBKDF2-HMAC-SHA256 (600k iterations)
+  wallet export/import; wrong password fails cleanly.
+- **Vendored crypto**: @noble/post-quantum 0.8.0 + @noble/hashes 2.5.0 (MIT)
+  in `src/vendor/` with attribution — no home-rolled lattice crypto, still
+  zero npm dependencies and no build step.
+- **UI**: founding spots counter + launch banner, badge display, invite-link
+  copy/declare, ML-KEM public key + encrypted request tools, keystore
+  export/import. Service-worker cache v3.1 incl. vendor modules.
+- 11 new tests (41 total): hybrid tamper either-half, ML-KEM round-trip,
+  keystore wrong-password, founding badge/bonus/101st/forged-double,
+  founder-weight-not-rigged, referral payout timing and abuse cases.
+
 ## v3.0.0 — December 2026 (Proof-of-Connection)
 
 The original idea, implemented faithfully: **mining is forming proven human
