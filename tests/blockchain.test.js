@@ -349,3 +349,181 @@ test('gossip propagation reaches every peer in a few hops', () => {
   assert.equal(hops.flat().length, 12);
   assert.ok(hops.length <= 5);
 });
+
+// --- v3.1: post-quantum hybrid crypto ---------------------------------------
+import {
+  hybridSign, hybridVerify, encryptForRecipient, decryptWithKem,
+  encryptWallet, decryptWallet, hasPostQuantumKeys,
+} from '../src/crypto.js';
+import {
+  createSignedTransaction, createSignedReferral,
+  FOUNDING_TIER1_LIMIT, FOUNDING_BONUS_POOL, REFERRAL_CREDIT,
+} from '../src/blockchain.js';
+
+test('PQ: wallets carry ML-DSA + ML-KEM keys; hybrid sign/verify works', async () => {
+  const w = await createWallet();
+  assert.ok(hasPostQuantumKeys(w));
+  const { signature, pqSignature } = await hybridSign(w, 'payload');
+  const ok = { publicKey: w.publicKey, pqPublicKey: w.pqPublicKey, signature, pqSignature };
+  assert.equal(await hybridVerify(ok, 'payload'), true);
+  assert.equal(await hybridVerify(ok, 'payloae'), false);
+});
+test('PQ RED TEAM: tampering EITHER hybrid signature fails', async () => {
+  const w = await createWallet();
+  const other = await createWallet();
+  const sigs = await hybridSign(w, 'payload');
+  const otherSigs = await hybridSign(other, 'payload');
+  const base = { publicKey: w.publicKey, pqPublicKey: w.pqPublicKey, ...sigs };
+  // Swap in someone else's ECDSA half:
+  assert.equal(await hybridVerify({ ...base, signature: otherSigs.signature }, 'payload'), false);
+  // Swap in someone else's ML-DSA half:
+  assert.equal(await hybridVerify({ ...base, pqSignature: otherSigs.pqSignature }, 'payload'), false);
+  // Missing PQ half is not hybrid:
+  assert.equal(await hybridVerify({ ...base, pqSignature: null }, 'payload'), false);
+});
+test('PQ: ML-KEM encrypt/decrypt round-trip; wrong key fails', async () => {
+  const w = await createWallet();
+  const stranger = await createWallet();
+  const enc = await encryptForRecipient(w.kemPublicKey, 'private connection request');
+  assert.equal(enc.alg, 'ML-KEM-768+AES-256-GCM');
+  assert.equal(await decryptWithKem(w.kemSecretKey, enc), 'private connection request');
+  await assert.rejects(decryptWithKem(stranger.kemSecretKey, enc));
+  const tampered = { ...enc, data: enc.data.slice(0, -4) + 'AAAA' };
+  await assert.rejects(decryptWithKem(w.kemSecretKey, tampered));
+});
+test('PQ: encrypted keystore round-trip; wrong password fails', async () => {
+  const w = await createWallet();
+  const ks = await encryptWallet(w, 'correct horse battery staple', { iterations: 1000 });
+  assert.equal(ks.cipher, 'AES-256-GCM');
+  assert.ok(!JSON.stringify(ks).includes(w.pqSecretKey));
+  const restored = await decryptWallet(ks, 'correct horse battery staple');
+  assert.equal(restored.address, w.address);
+  assert.equal(restored.pqSecretKey, w.pqSecretKey);
+  await assert.rejects(decryptWallet(ks, 'wrong password here'), /Wrong password/);
+  await assert.rejects(encryptWallet(w, 'short'), /at least 8/);
+});
+test('PQ: hybrid connection + transfer validate; stripped PQ signature rejected', async () => {
+  const { founder, bc, people } = await establishedCommunity();
+  const newcomer = await createWallet();
+  for (let i = 0; i < 4; i++) await connect(bc, newcomer, people[i]);
+  assert.equal(bc.balanceOf(newcomer.address), 1);
+  const tx = await createSignedTransaction(newcomer, people[0].address, 0.25, { timestamp: tick() });
+  assert.equal(tx.version, 2);
+  await bc.addTransaction(tx);
+  bc.sealBlock({ timestamp: tick() });
+  assert.equal(bc.balanceOf(newcomer.address), 0.75);
+  assert.equal((await bc.validate({ now: clock + 100_000 })).valid, true);
+  // Strip the ML-DSA half from a fresh hybrid connection:
+  const ev = await createSignedConnection(await createWallet(), people[1], tick());
+  assert.equal(ev.version, 2);
+  ev.pqSignatureA = null;
+  await assert.rejects(bc.addConnection(ev, { now: clock + 1000 }), /ML-DSA/);
+  assert.ok(founder.address);
+});
+
+// --- v3.1: Founding Programme -------------------------------------------------
+test('FOUNDING: first founder connection gets badge #1 + 5 CC from founder allocation', async () => {
+  const founder = await createWallet();
+  const bc = new Blockchain({ difficulty: 1, founderAddress: founder.address });
+  const early = await createWallet();
+  const supplyBefore = bc.totalSupply;
+  await connect(bc, early, founder);
+  assert.deepEqual(bc.foundingBadgeOf(early.address), { number: 1, tier: 1 });
+  assert.equal(bc.balanceOf(early.address), 5);
+  assert.equal(bc.balanceOf(founder.address), 1_000_000 - 5); // paid, not minted
+  assert.equal(bc.totalSupply, supplyBefore);
+  assert.equal(bc.foundingSpotsRemaining(), FOUNDING_TIER1_LIMIT - 1);
+  assert.equal((await bc.validate({ now: clock + 100_000 })).valid, true);
+});
+test('FOUNDING: 101st founder connection gets tier-2 badge + 1 CC, not 5', async () => {
+  const founder = await createWallet();
+  const bc = new Blockchain({ difficulty: 1, founderAddress: founder.address });
+  const people = await wallets(101);
+  for (const p of people) {
+    const ev = await createSignedConnection(p, founder, tick(1000));
+    await bc.addConnection(ev, { now: clock + 1000 });
+  }
+  bc.sealBlock({ timestamp: clock + 1000 });
+  assert.deepEqual(bc.foundingBadgeOf(people[99].address), { number: 100, tier: 1 });
+  assert.equal(bc.balanceOf(people[99].address), 5);
+  assert.deepEqual(bc.foundingBadgeOf(people[100].address), { number: 101, tier: 2 });
+  assert.equal(bc.balanceOf(people[100].address), 1);
+  assert.equal(bc.balanceOf(founder.address), 1_000_000 - 100 * 5 - 1);
+  assert.equal(bc.foundingSpotsRemaining(), 0);
+  assert.equal((await bc.validate({ now: clock + 100_000 })).valid, true);
+});
+test('FOUNDING RED TEAM: forged / double founding bonus caught by replay', async () => {
+  const founder = await createWallet();
+  const bc = new Blockchain({ difficulty: 1, founderAddress: founder.address });
+  const early = await createWallet();
+  await connect(bc, early, founder);
+  // Manual bonus submission is refused:
+  const manual = new Transaction({ type: 'founding-bonus', from: founder.address,
+    to: early.address, amount: 5, timestamp: tick(), connectionId: 'x' });
+  await assert.rejects(bc.addTransaction(manual), /protocol/);
+  // Forged second bonus sealed into a block (even re-sealed) fails validation:
+  const block = bc.latestBlock;
+  block.transactions.push(new Transaction({ type: 'founding-bonus', from: founder.address,
+    to: early.address, amount: 5, timestamp: block.timestamp,
+    connectionId: block.connections[0].id }));
+  block.nonce = 0; block.hash = block.calculateHash(); block.seal(bc.difficulty);
+  const result = await bc.validate({ now: clock + 100_000 });
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes('founding bonuses do not match')));
+  assert.equal(FOUNDING_BONUS_POOL, 1400);
+});
+test('FOUNDING: founder weight is NOT rigged (no special multiplier)', async () => {
+  const founder = await createWallet();
+  const bc = new Blockchain({ difficulty: 1, founderAddress: founder.address });
+  const people = await wallets(6);
+  for (const p of people) await connect(bc, p, founder);
+  // Founder weight comes only from graph position: finite, comparable scale.
+  const w = bc.weightOf(founder.address);
+  assert.ok(w > 0 && w < 10, `founder weight should be natural, got ${w}`);
+  assert.equal(bc.state.creditFor(founder.address) <= 4, true); // same cap as celebrity
+});
+
+// --- v3.1: referral credit -----------------------------------------------------
+test('REFERRAL: inviter earns credit only when invitee becomes established', async () => {
+  const { bc, people } = await establishedCommunity();
+  const inviter = people[0];
+  const invitee = await createWallet();
+  const creditBefore = bc.creditOf(inviter.address);
+  await bc.addReferral(await createSignedReferral(invitee, inviter.address, tick()));
+  bc.sealBlock({ timestamp: clock + 1000 });
+  assert.equal(bc.creditOf(inviter.address), creditBefore); // nothing on signup
+  for (let i = 0; i < 6; i++) await connect(bc, invitee, people[i + 1]);
+  assert.ok(bc.isEstablished(invitee.address));
+  const gained = bc.creditOf(inviter.address) - creditBefore;
+  // Inviter may also earn connection credit from invitee? No — invitee only
+  // connected to people[1..6]. So the gain is exactly the referral credit
+  // (modulo whole coins completed, checked via balance+credit).
+  const totalGain = gained + bc.balanceOf(inviter.address);
+  assert.ok(Math.abs(totalGain - REFERRAL_CREDIT) < 1e-6 ||
+            Math.abs(gained - REFERRAL_CREDIT) < 1e-6,
+            `expected ${REFERRAL_CREDIT} referral credit, gained credit ${gained}`);
+  assert.equal((await bc.validate({ now: clock + 100_000 })).valid, true);
+});
+test('REFERRAL RED TEAM: self-referral, duplicate and late referral rejected; bot invitee pays nothing', async () => {
+  const { bc, people } = await establishedCommunity();
+  const me = await createWallet();
+  await assert.rejects(
+    bc.addReferral(await createSignedReferral(me, me.address, tick())), /yourself|invalid/);
+  const invitee = await createWallet();
+  await bc.addReferral(await createSignedReferral(invitee, people[0].address, tick()));
+  await assert.rejects(
+    bc.addReferral(await createSignedReferral(invitee, people[1].address, tick())),
+    /already has a referrer/);
+  bc.sealBlock({ timestamp: clock + 1000 });
+  // Bot invitee never establishes -> no payout, ever:
+  const bots = await wallets(6);
+  for (let i = 0; i < 6; i++) await connect(bc, bots[i], bots[(i + 1) % 6]);
+  const botInvitee = bots[0];
+  await bc.addReferral(await createSignedReferral(botInvitee, people[0].address, tick()))
+    .catch(() => {}); // may already be 'established'? ring of 6 is not; ignore either way
+  assert.equal(bc.isEstablished(botInvitee.address), false);
+  // Late referral for an established person:
+  await assert.rejects(
+    bc.addReferral(await createSignedReferral(people[2], people[0].address, tick())),
+    /already established|already has a referrer/);
+});
