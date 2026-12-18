@@ -3,41 +3,120 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#000000" />
-  <meta name="description" content="Custom Blockchain Cryptocurrency App" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0a0c10" />
+  <meta name="description" content="Connection Coin — learn blockchain by building one in your browser. Signed transactions, proof-of-work mining, and a peer network where every user connects to 4 others. Educational; not real money." />
   <meta name="mobile-web-app-capable" content="yes" />
-  <title>Crypto App</title>
-  <link rel="manifest" href="/manifest.json" />
-  <link rel="icon" type="image/png" href="/file_00000000aec861f6a01b25fd6d89567a.png />
-  <link rel="stylesheet" href="/style.css" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Connection Coin — Learn Blockchain by Building One</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <div class="app-container">
-    <h1>Welcome to the Crypto App</h1>
-    <div class="balance-info">
-      <p>Total Coins: <span id="total-coins">Loading...</span></p>
-      <p>Your Balance: <span id="user-balance">Loading...</span></p>
+  <header>
+    <img src="./icons/icon-192.png" alt="" width="44" height="44" />
+    <div>
+      <h1>Connection Coin</h1>
+      <p>Learn blockchain by building one in your browser. Every user connects to 4 others.</p>
     </div>
-    <button id="connect-wallet">Connect Wallet</button>
-    <div class="transaction-section">
-      <h2>Send Coins</h2>
-      <form id="send-coins-form">
-        <input type="text" id="recipient-id" placeholder="Recipient ID" required />
-        <input type="number" id="amount" placeholder="Amount" required />
-        <button type="submit">Send Coins</button>
+  </header>
+
+  <main>
+    <section class="stats" aria-label="Network statistics">
+      <div><span id="stat-height">–</span><label>Block height</label></div>
+      <div><span id="stat-supply">–</span><label>Total supply (CC)</label></div>
+      <div><span id="stat-pending">–</span><label>Pending txs</label></div>
+      <div><span id="stat-difficulty">–</span><label>Difficulty</label></div>
+    </section>
+
+    <section class="card" id="wallet-card">
+      <h2>👛 Your wallet</h2>
+      <div id="no-wallet">
+        <p>No wallet yet. Create one — it generates a real ECDSA keypair in your browser. Nothing leaves your device.</p>
+        <button id="create-wallet">Create wallet</button>
+        <label class="file-btn">Import wallet JSON <input type="file" id="import-wallet" accept="application/json" hidden /></label>
+      </div>
+      <div id="has-wallet" hidden>
+        <p class="addr">Address<br /><code id="wallet-address"></code>
+          <button id="copy-address" class="ghost">Copy</button></p>
+        <p class="balance"><span id="user-balance">0</span> CC
+          <small id="available-note"></small></p>
+        <button id="export-wallet" class="ghost">Export wallet JSON</button>
+        <button id="forget-wallet" class="ghost danger">Forget wallet</button>
+        <p class="warn">⚠️ Educational only: your private key is stored in this browser's localStorage. Never use it for real money.</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>⛏️ Mine a block</h2>
+      <p>Mining seals pending transactions into a block by finding a nonce whose SHA-256 hash starts with
+         <code id="difficulty-zeros">00</code> — and pays you a <strong>50 CC</strong> reward. That's how new coins are born.</p>
+      <button id="mine" disabled>Mine block (+50 CC)</button>
+      <span id="mine-status" role="status"></span>
+    </section>
+
+    <section class="card">
+      <h2>💸 Send coins</h2>
+      <form id="send-form">
+        <label>Recipient address
+          <input type="text" id="recipient" placeholder="CC…" required autocomplete="off" /></label>
+        <label>Amount (CC)
+          <input type="number" id="amount" placeholder="10" min="0.000001" step="any" required /></label>
+        <label>Memo (optional)
+          <input type="text" id="memo" placeholder="For lunch" maxlength="80" /></label>
+        <button type="submit" id="send-btn" disabled>Sign &amp; send</button>
       </form>
-    </div>
-  </div>
-  <script src="/blockchain.js"></script>
+      <p id="send-status" role="status"></p>
+      <p class="hint">Tip: create a second wallet in a private window, copy its address, send to it — then export/import the chain below to sync.</p>
+    </section>
+
+    <section class="card">
+      <h2>🕸️ The connection network</h2>
+      <p>Each peer connects to at most <strong>4 others</strong>. When you mine or send, news gossips hop-by-hop.
+         Watch it spread:</p>
+      <canvas id="network" width="640" height="360" aria-label="Peer network visualisation"></canvas>
+      <button id="propagate" class="ghost">Broadcast a block</button>
+      <span id="propagate-status" role="status"></span>
+    </section>
+
+    <section class="card">
+      <h2>🔗 Chain explorer</h2>
+      <div class="row">
+        <button id="validate" class="ghost">Validate chain</button>
+        <button id="tamper" class="ghost danger">😈 Tamper demo</button>
+        <button id="export-chain" class="ghost">Export chain JSON</button>
+        <label class="file-btn">Import chain <input type="file" id="import-chain" accept="application/json" hidden /></label>
+        <button id="reset-chain" class="ghost danger">Reset</button>
+      </div>
+      <p id="chain-status" role="status"></p>
+      <div id="pending-list"></div>
+      <div id="chain"></div>
+    </section>
+
+    <section class="card learn">
+      <h2>🎓 How it works</h2>
+      <ol>
+        <li><strong>Wallet = keypair.</strong> Your address is a hash of your public key. Only your private key can sign spending.</li>
+        <li><strong>Transactions are signed</strong> with ECDSA — change one digit of the amount and the signature breaks.</li>
+        <li><strong>Mining = proof of work.</strong> Miners brute-force a nonce until the block hash starts with zeros. Expensive to make, instant to check.</li>
+        <li><strong>Blocks link by hash.</strong> Each block contains the previous block's hash, so rewriting history breaks every link after it — try the tamper demo.</li>
+        <li><strong>Balances are computed, not stored.</strong> Your balance is just the sum of every transaction in the chain that mentions you.</li>
+      </ol>
+    </section>
+  </main>
+
+  <footer>
+    <p>Connection Coin is an educational project by Edward Siringi (est. April 2025, revived Dec 2026).
+       It is <strong>not</strong> real money and has no monetary value. MIT licensed —
+       <a href="https://github.com/siringian-supremacy/Connection_coin">source on GitHub</a>.</p>
+  </footer>
+
+  <script type="module" src="./src/app.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/service-worker.js')
-          .then(reg => console.log('Service Worker registered:', reg.scope))
-          .catch(err => console.error('Service Worker registration failed:', err));
-      });
+      window.addEventListener('load', () =>
+        navigator.serviceWorker.register('./service-worker.js').catch(console.error));
     }
   </script>
 </body>
