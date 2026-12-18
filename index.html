@@ -44,6 +44,11 @@
       <h2 id="accept-title">Someone accepted your invitation</h2>
       <p>Tap the button to finish connecting. That's it — nothing else to do.</p>
       <button id="accept-finish" class="primary huge">🤝 Finish connecting</button>
+      <div id="accept-done" hidden>
+        <p id="accept-done-text"><strong>One last step:</strong> send this link back so they know you are connected.</p>
+        <button id="accept-done-share" class="primary huge">📤 Send it back</button>
+        <button id="accept-done-copy" class="ghost">Copy link</button>
+      </div>
       <button id="accept-dismiss" class="ghost">Not now</button>
       <p id="accept-status" role="status"></p>
     </section>
@@ -131,7 +136,9 @@
       <button id="show-qr" class="ghost big-btn">📷 Show my QR code</button>
       <div id="qr-wrap" hidden>
         <canvas id="qr-canvas" width="320" height="320" aria-label="Your connect QR code"></canvas>
-        <p class="hint">Your friend points their phone camera at this code.</p>
+        <p class="hint">Your friend points their phone camera at this code. The code is
+           detailed because it carries the key that keeps your messages private —
+           if their camera struggles, send the link instead; it always works.</p>
       </div>
       <button id="scan-qr" class="ghost big-btn" hidden>📸 Scan a friend's QR code</button>
       <div id="scan-wrap" hidden>
@@ -250,13 +257,15 @@
               who started this in April 2025, began with 1,000,000 coins, written down
               publicly from day one. Every coin after that is earned by connecting.
               He gets no hidden advantage — the same rules apply to him.</li>
-          <li><strong>No company server.</strong> When you connect, your phones pass
-              signed messages to each other through free public relay stations
-              (the same kind the Nostr network uses). Relays can delay a message,
-              but they cannot fake one — every agreement is checked on your phone.
-              If you are offline, everything still works and syncs later. Your
-              account itself lives on this phone, which is why saving your
-              account file matters. It is a learning project, not real money.</li>
+          <li><strong>No company server, and relays can't read your messages.</strong>
+              When you connect, your phones pass signed messages to each other
+              through free public relay stations (the same kind the Nostr network
+              uses), sealed so only the other person's phone can open them.
+              Relays can delay a message, but they cannot read or fake one —
+              every agreement is checked on your phone. If you are offline,
+              everything still works with links and syncs later. Your account
+              itself lives on this phone, which is why saving your account file
+              matters. It is a learning project, not real money.</li>
         </ol>
         <details class="tech">
           <summary>For the curious: the technical words</summary>
@@ -266,12 +275,16 @@
              multiplied by an optional verification tier (phone ×1.5, ID ×2.5 — only a
              signed flag is stored, never documents). Credit per connection is capped
              at 4; difficulty adjusts every 20 minted coins, bounded 2–50. Invite
-             replies use ML-KEM-768-encrypted payloads in the advanced tools, and the
+             replies are ML-KEM-768-encrypted, and the
              account file is AES-256-GCM encrypted with a PBKDF2-derived key
-             (600,000 iterations). Transport (v3.3) is serverless: signed events
-             travel as Nostr kind-30721 events through public relays, Schnorr-signed
-             with a separate transport key (vendored @noble/curves); relays are
-             untrusted couriers and blocks merge only after full replay validation.
+             (600,000 iterations). Transport (v3.4) is serverless and encrypted:
+             the canonical signed connection-request JSON travels inside
+             ML-KEM-768 + AES-256-GCM encrypted Nostr kind-30721 envelopes
+             through public relays (ephemeral Schnorr sender keys, vendored
+             @noble/curves), so relays see ciphertext and routing tags only —
+             no names, addresses or graph. Blocks gossip peer-to-peer the same
+             way and merge only after full replay validation; encrypted
+             reply/done links are the offline fallback.
              Full detail:
              <a href="https://github.com/siringian-supremacy/Connection_coin/blob/main/WHITEPAPER.md">read the whitepaper</a>.</p>
         </details>
@@ -299,11 +312,14 @@
         </div>
 
         <h3>Relays (serverless transport)</h3>
-        <p class="hint">Connection Coin has no server. Signed connection requests and
-           blocks travel through free public Nostr relays (kind 30721). Relays are
-           untrusted: they can delay or drop, never forge — protocol signatures and
-           replay validation decide truth on this device. Several relays are used
-           at once; links/QR remain as fallback.</p>
+        <p class="hint">Connection Coin has no server. Connection requests and blocks
+           travel through free public Nostr relays (kind 30721), encrypted to the
+           recipient with ML-KEM-768 + AES-256-GCM — relays see ciphertext plus
+           routing tags only (no names, addresses, message type or graph; sender
+           transport keys are ephemeral). Relays are untrusted: they can delay or
+           drop, never read or forge — protocol signatures and replay validation
+           decide truth on this device. Several relays are used at once;
+           encrypted links/QR remain as fallback.</p>
         <p class="hint" id="relay-detail">Relays: not started yet.</p>
         <p class="hint">Transport public key (reachability only, holds no coins):<br />
           <code id="my-nostr-pubkey">—</code></p>
@@ -335,6 +351,8 @@
             <input type="text" id="peer-pubkey" placeholder="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…" required autocomplete="off" /></label>
           <label class="field">Their transport public key (hex, optional — for automatic delivery)
             <input type="text" id="peer-nostr-pubkey" placeholder="64 hex characters" autocomplete="off" /></label>
+          <label class="field">Their ML-KEM public key (base64, needed for encrypted relay delivery)
+            <input type="text" id="peer-kem-pubkey-request" placeholder="MIIB…" autocomplete="off" /></label>
           <button type="submit" id="request-btn" class="ghost">Sign connection request (download JSON)</button>
           <button type="button" id="request-relay-btn" class="ghost">Send request automatically via relays</button>
         </form>

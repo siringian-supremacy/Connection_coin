@@ -56,17 +56,22 @@ connecting to a fresh alt account or a bot is worth **nothing**.
    be password-encrypted (AES-256-GCM + PBKDF2 600k). Primitives are vendored
    [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum)
    (MIT, `src/vendor/`) — no home-rolled lattice crypto, no npm dependencies.
-9. **Serverless transport (v3.3).** There is **no Connection Coin server**.
-   Signed connection requests/acceptances and sealed blocks travel through
-   free public [Nostr](https://nostr.com) relays as kind-30721 events
-   (Schnorr-signed transport identity, vendored @noble/curves). Relays are
-   untrusted couriers — they can delay or drop, never forge: protocol
-   signatures are verified and blocks merge only after full replay
-   validation. Share a link or QR code; the other person taps **Yes** once
-   and both phones finish automatically. Offline still works (publishing
-   queues; links/QR are the fallback) and syncs on next open. Consensus is
-   eventual consistency by replay, not global consensus — see
-   [WHITEPAPER.md](./WHITEPAPER.md).
+9. **Serverless encrypted transport (v3.4).** There is **no Connection Coin
+   server**. The canonical signed connection-request JSON
+   (`a`, `b`, public keys, signatures, timestamp) remains the core
+   mechanism, fully automated — users tap **Yes** and never see JSON
+   outside Advanced. It travels **encrypted to the recipient**
+   (ML-KEM-768 + AES-256-GCM) inside kind-30721
+   [Nostr](https://nostr.com) relay envelopes, or inside encrypted
+   reply/done links offline. Relays see ciphertext plus minimal routing
+   tags only — no names, addresses, message type or graph; sender
+   transport keys are ephemeral. Connect links carry the inviter's
+   ML-KEM public key, so a brand-new person's first accept is encrypted:
+   open link → create account (one tap) → connected automatically,
+   referral + founding spot included. Blocks gossip peer-to-peer
+   encrypted, never broadcast, and merge only after full replay
+   validation. Consensus is eventual consistency by replay, not global
+   consensus — see [WHITEPAPER.md](./WHITEPAPER.md).
 
 Blocks are sealed with light proof-of-work purely as tamper-evidence.
 **Sealing pays nothing** — there is no mining reward. Validation replays the
@@ -86,7 +91,7 @@ Run locally:
 git clone https://github.com/siringian-supremacy/Connection_coin.git
 cd Connection_coin
 npm start          # http://localhost:8000 (any static server works)
-npm test           # 53 tests, node:test, zero npm dependencies
+npm test           # 57 tests, node:test, zero npm dependencies
 ```
 
 ## Architecture
@@ -107,13 +112,15 @@ flowchart LR
 |---|---|
 | `src/blockchain.js` | Proof-of-Connection core: connection events, graph weight, established rule, difficulty adjustment, tier attestations, mint replay validation |
 | `src/crypto.js` | Pure-JS SHA-256, WebCrypto ECDSA, hybrid ML-DSA signing, ML-KEM encryption, encrypted keystore |
-| `src/relay.js` | Serverless transport: Nostr relay client, Schnorr-signed envelopes, replay-validated block merge, spam guards |
+| `src/relay.js` | Serverless encrypted transport: Nostr relay client, ML-KEM-encrypted envelopes, replay-validated block merge, spam guards |
+| `src/flow.js` | Connect-link / newcomer flow: invite links carrying ML-KEM keys, automated accept, encrypted reply/done links |
 | `src/qr.js` | QR codes for connect links (vendored encoder) |
 | `src/vendor/` | Vendored @noble/post-quantum + @noble/hashes + @noble/curves + qrcode-generator (all MIT) — see `src/vendor/README.md` |
 | `src/network.js` | Peer gossip model (each peer connects to ≤4 others) |
 | `src/app.js` | Friendly mobile UI: one-tap account, share link/QR to connect, practice people, founding spots |
 | `tests/blockchain.test.js` | 41 tests incl. red-team regression suite |
-| `tests/relay.test.js` | 12 transport tests (mock WebSocket, no live network) |
+| `tests/relay.test.js` | 12 encrypted-transport tests (mock WebSocket, no live network) |
+| `tests/flow.test.js` | 4 newcomer-flow / offline-fallback / privacy-audit tests |
 | `WHITEPAPER.md` | Concept, formulas, Sybil analysis, attacks & defences, honest limits |
 
 ## Security
@@ -143,11 +150,16 @@ risks are documented honestly in
 - **Dec 2026** — v3.3: **serverless launch transport** — public Nostr relays
   carry signed requests/blocks (no Connection Coin server), QR codes,
   one-tap-each-side connecting, offline queue + sync on open.
+- **Dec 2026** — v3.4: **encrypted payloads + newcomer flow** — relay
+  envelopes and reply/done links are ML-KEM-encrypted (relays see
+  ciphertext only), JSON core retained but automated, seamless
+  link → create account → connected path.
 
 ## ⚠️ Disclaimer
 
 Educational project. Connection Coin is **not real money** and has no
-monetary value. Transport is serverless (public Nostr relays + link/QR
-fallback) with eventual consistency by replay validation — there is no
-global consensus and no push notification when the app is closed. Do not use
-these wallets for anything of value. MIT licensed — contributions welcome.
+monetary value. Transport is serverless and encrypted (public Nostr relays
+carry ciphertext only + encrypted link/QR fallback) with eventual
+consistency by replay validation — there is no global consensus and no
+push notification when the app is closed. Do not use these wallets for
+anything of value. MIT licensed — contributions welcome.

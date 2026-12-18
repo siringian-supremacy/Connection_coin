@@ -1,5 +1,50 @@
 # Changelog
 
+## v3.4.0 — December 2026 (encrypted payloads + newcomer flow)
+
+Option C, as chosen by Edward: encrypted relay payloads + link/QR
+fallback. The original signed connection-request JSON remains the core
+mechanism, fully automated — users never see JSON outside Advanced.
+Protocol rules unchanged; no rigged founder weight.
+
+### Changed
+- **Encrypted relay envelopes** (`src/relay.js`): inner
+  `{type, payload}` (canonical connection/block JSON, names, addresses,
+  referral) encrypted to the recipient's **ML-KEM-768** public key with
+  **AES-256-GCM**. Relays see `{v, app, enc}` + tags `t`/`d=<random>`/`p`
+  only — no names, addresses, message type or graph (v3.3 `d` tags leaked
+  pair addresses/block hashes; fixed). Sender transport keys are now
+  ephemeral per envelope; subscriptions are `#p`-only; plaintext v1
+  envelopes are rejected. Residual metadata (recipient transport key,
+  timing, size) documented in WHITEPAPER §9.
+- **Chain sync is peer-to-peer gossip**: sealed blocks are encrypted
+  separately to each known real peer (capped), never broadcast. Practice
+  blocks still never published; merge/fork/orphan handling unchanged.
+- **Newcomer flow as main path** (`src/flow.js`, new): connect link/QR
+  carries the inviter's ML-KEM public key, so a person with no wallet
+  opens it → "Edward wants to connect with you" → one-tap account
+  (optional name/password) → referral declared/sealed, connection
+  half-signed, encrypted accept sent via relays or encrypted reply link,
+  founding spot claimed on completion, progress/celebration in plain
+  words. Returning user: Accept only. Already-connected pair: friendly
+  "You're already connected" state. Referral declarations now ride
+  inside the encrypted accept so the inviter's chain records them.
+- **Offline two-share fallback**: encrypted reply link → inviter finishes
+  → encrypted done link back, plain-language guidance each step. Legacy
+  plaintext reply links from old (pre-ML-KEM) connect links still parse.
+- Advanced direct relay requests now require the peer ML-KEM public key
+  (new field); JSON file export/import unchanged.
+- 4 new tests (57 total, `tests/flow.test.js`): newcomer end-to-end
+  (link → create → encrypted accept → countersign → founding #1 + bonus +
+  referral, both chains validate), offline encrypted reply/done links,
+  privacy audit (published envelopes + reply/done links contain no
+  plaintext address/name/key/JSON fields; minimal tags; connect link
+  carries no secret material), tampered/old link handling. Relay tests
+  updated for the encrypted API incl. wrong-recipient decrypt failure.
+- Service-worker cache v3.4 incl. `src/flow.js`. Known limit: ML-KEM key
+  makes connect links ~1.9k chars and QR codes dense — links are the
+  reliable path.
+
 ## v3.3.0 — December 2026 (serverless launch transport)
 
 No Connection Coin server: signed events travel through free public Nostr
