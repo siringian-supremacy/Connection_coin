@@ -1,6 +1,12 @@
-// Connection Coin v3 UI — Proof-of-Connection. All state in localStorage.
+// Connection Coin — friendly UI layer.
+// Baseline user: someone who struggles with basic computer tasks, on a phone.
+// One tap to join, share a link to connect, plain words everywhere.
+// ALL protocol/crypto logic lives in blockchain.js / crypto.js and is
+// unchanged: mutually-signed connections, hybrid post-quantum signatures,
+// founding programme, referrals, tiers. Technical detail is tucked under
+// "How it works" and "Advanced" in index.html. State stays in localStorage.
 import {
-  Blockchain, Transaction, ConnectionEvent,
+  Blockchain, ConnectionEvent,
   createSignedConnection, createSignedAttestation, createSignedTransaction,
   createSignedReferral, signConnection,
   FOUNDER_ADDRESS,
@@ -8,26 +14,29 @@ import {
 import {
   createWallet, addPostQuantumKeys, hasPostQuantumKeys,
   encryptForRecipient, decryptWithKem, encryptWallet, decryptWallet,
+  bytesToB64, b64ToBytes,
 } from './crypto.js';
 
 const $ = (id) => document.getElementById(id);
-const short = (a) => (a ? `${a.slice(0, 8)}…${a.slice(-4)}` : '—');
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const fmt = (x, d = 2) => Number(x).toFixed(d).replace(/\.?0+$/, '') || '0';
+const ADDRESS_RE = /^CC[0-9a-f]{40}$/;
 
-// Demo attestor: a local wallet that signs DEMO tier attestations. In
-// production this role belongs to a KYC provider; here it is labelled demo.
-let demoAttestor = load('connection-coin-demo-attestor-v3');
-let chain = loadChain();
-let wallet = load('connection-coin-wallet-v3');
-let demoPeople = load('connection-coin-demo-people-v3') ?? []; // [{name, wallet}]
-// Invite link: ?ref=CC… — remembered until the visitor declares it on-chain.
-const refParam = new URLSearchParams(location.search).get('ref');
-if (refParam && /^CC[0-9a-f]{40}$/.test(refParam))
-  localStorage.setItem('connection-coin-pending-referrer', refParam);
-const pendingReferrer = () => localStorage.getItem('connection-coin-pending-referrer');
-
+// --- stored state (keys unchanged from v3 so existing accounts carry over) ---
+const K = {
+  chain: 'connection-coin-chain-v3',
+  wallet: 'connection-coin-wallet-v3',          // plain (only if no password)
+  walletEnc: 'connection-coin-wallet-enc-v3',   // password-encrypted keystore
+  profile: 'connection-coin-profile-v1',        // { name }
+  contacts: 'connection-coin-contacts-v1',      // address -> friendly name
+  demoPeople: 'connection-coin-demo-people-v3',
+  demoAttestor: 'connection-coin-demo-attestor-v3',
+  pendingInvite: 'connection-coin-pending-invite-v1',
+  pendingAccept: 'connection-coin-pending-accept-v1',
+  pendingDone: 'connection-coin-pending-done-v1',
+  pendingReferrer: 'connection-coin-pending-referrer',
+};
 function load(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
 }
@@ -35,145 +44,350 @@ function save(key, value) {
   if (value) localStorage.setItem(key, JSON.stringify(value));
   else localStorage.removeItem(key);
 }
+
+let demoAttestor = load(K.demoAttestor);
+let chain = loadChain();
+let wallet = load(K.wallet);                    // null if locked or new
+let lockedKeystore = wallet ? null : load(K.walletEnc);
+let sessionPassword = null;                     // memory only, never stored
+let profile = load(K.profile) ?? { name: '' };
+let contacts = load(K.contacts) ?? {};
+let demoPeople = load(K.demoPeople) ?? [];      // [{name, wallet, kind}]
+let replyLink = null;                           // acceptance reply to share back
+let pendingRestore = null;                      // { data, row } awaiting password
+let pendingSend = null;                         // { to, name, amount, memo }
+
 function loadChain() {
   try {
-    const raw = localStorage.getItem('connection-coin-chain-v3');
+    const raw = localStorage.getItem(K.chain);
     if (raw) return Blockchain.fromJSON(JSON.parse(raw));
   } catch { /* corrupted storage falls through to a fresh chain */ }
   return freshChain();
 }
 function freshChain() {
-  return new Blockchain({
-    trustedAttestors: demoAttestor ? [demoAttestor.address] : [],
-  });
+  return new Blockchain({ trustedAttestors: demoAttestor ? [demoAttestor.address] : [] });
 }
-function saveChain() { save('connection-coin-chain-v3', chain.toJSON()); }
+function saveChain() { save(K.chain, chain.toJSON()); }
 function download(name, data) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
   a.download = name; a.click(); URL.revokeObjectURL(a.href);
 }
+
+// --- link payloads: JSON -> base64url, so connecting is just sharing a link ---
+const encodePayload = (obj) =>
+  bytesToB64(new TextEncoder().encode(JSON.stringify(obj)))
+    .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+function decodePayload(s) {
+  try {
+    const b64 = s.replaceAll('-', '+').replaceAll('_', '/');
+    return JSON.parse(new TextDecoder().decode(b64ToBytes(b64)));
+  } catch { return null; }
+}
+
+// Capture invite / acceptance / done links, remember them across the
+// create-account and unlock steps, then clean the address bar.
+(function captureLinks() {
+  const params = new URLSearchParams(location.search);
+  const connect = params.get('connect') ? decodePayload(params.get('connect')) : null;
+  const ref = params.get('ref');
+  if (connect && ADDRESS_RE.test(connect.a ?? '') && typeof connect.p === 'string') {
+    save(K.pendingInvite, { name: String(connect.n ?? '').slice(0, 30) || null,
+      address: connect.a, publicKey: connect.p });
+  } else if (ref && ADDRESS_RE.test(ref)) {
+    // Old-style invite link (address only): we can record who invited them,
+    // even though finishing the connection needs the full connect link.
+    save(K.pendingInvite, { name: ref === FOUNDER_ADDRESS ? 'Edward' : null,
+      address: ref, publicKey: null });
+  }
+  if (ref && ADDRESS_RE.test(ref)) localStorage.setItem(K.pendingReferrer, ref);
+  const accept = params.get('accept') ? decodePayload(params.get('accept')) : null;
+  if (accept?.e) save(K.pendingAccept, { name: String(accept.n ?? '').slice(0, 30) || null, event: accept.e });
+  const done = params.get('done') ? decodePayload(params.get('done')) : null;
+  if (done?.e) save(K.pendingDone, { name: String(done.n ?? '').slice(0, 30) || null, event: done.e });
+  if (params.has('connect') || params.has('ref') || params.has('accept') || params.has('done'))
+    history.replaceState(null, '', location.pathname);
+})();
+const pendingInvite = () => load(K.pendingInvite);
+const pendingAccept = () => load(K.pendingAccept);
+const pendingReferrer = () => localStorage.getItem(K.pendingReferrer);
+
+// --- friendly names, avatars, stars ---
+const myName = () => profile.name?.trim() || 'A friend';
 const nameOf = (address) => {
   if (wallet && address === wallet.address) return 'You';
-  if (address === FOUNDER_ADDRESS) return 'Founder';
-  return demoPeople.find((p) => p.wallet.address === address)?.name ?? short(address);
+  if (address === FOUNDER_ADDRESS) return 'Edward (founder)';
+  return demoPeople.find((p) => p.wallet.address === address)?.name
+    ?? contacts[address]
+    ?? `Friend ••${address.slice(-4)}`;
 };
-const tierBadge = (t) => ['Tier 0 · open', 'Tier 1 · phone ✓', 'Tier 2 · ID ✓'][t] ?? `Tier ${t}`;
-
-function render() {
-  $('stat-difficulty').textContent = fmt(chain.connectionsPerCoin);
-  $('stat-supply').textContent = chain.totalSupply.toLocaleString();
-  $('stat-minted').textContent = chain.connectionMintedSupply.toLocaleString();
-  $('stat-height').textContent = chain.height;
-  $('founding-spots').textContent = chain.foundingSpotsRemaining();
-  const myBadge = wallet ? chain.foundingBadgeOf(wallet.address) : null;
-  $('founding-note').textContent = myBadge
-    ? `🏅 You are Founding Connector #${myBadge.number} (tier ${myBadge.tier}) — permanent, on-chain.`
-    : `${chain.foundingCount} founding connection(s) claimed. Connect directly to the founder ` +
-      `(${short(FOUNDER_ADDRESS)}) to claim yours — bonus is paid from the founder allocation, never minted.`;
-  $('copy-invite').disabled = !wallet;
-  const ref = pendingReferrer();
-  $('declare-referral').hidden = !(wallet && ref && ref !== wallet.address &&
-    !chain.state.referrals.has(wallet.address));
-
-  $('no-wallet').hidden = !!wallet;
-  $('has-wallet').hidden = !wallet;
-  $('send-btn').disabled = !wallet;
-  $('request-btn').disabled = !wallet;
-  $('tier1').disabled = !wallet || chain.tierOf(wallet.address) >= 1;
-  $('tier2').disabled = !wallet || chain.tierOf(wallet.address) >= 2;
-  if (wallet) {
-    const balance = chain.balanceOf(wallet.address);
-    if (!hasPostQuantumKeys(wallet)) { // v3 wallet: upgrade in place
-      addPostQuantumKeys(wallet); save('connection-coin-wallet-v3', wallet);
-    }
-    $('wallet-address').textContent = wallet.address;
-    $('my-pubkey').textContent = wallet.publicKey;
-    $('my-kem-pubkey').textContent = wallet.kemPublicKey;
-    $('user-balance').textContent = fmt(balance, 6);
-    const avail = chain.availableBalance(wallet.address);
-    $('available-note').textContent = avail !== balance ? `(${fmt(avail, 6)} CC available, rest pending)` : '';
-    $('wallet-meta').textContent =
-      `${tierBadge(chain.tierOf(wallet.address))} · weight ${fmt(chain.weightOf(wallet.address))} · ` +
-      `${chain.connectionsOf(wallet.address).length} connections · ` +
-      (chain.isEstablished(wallet.address) ? 'established ✓' : 'not established yet');
-    const credit = chain.creditOf(wallet.address);
-    const need = chain.connectionsPerCoin;
-    $('credit-bar').style.width = `${Math.min(100, (credit / need) * 100)}%`;
-    $('credit-note').textContent =
-      `Minting credit ${fmt(credit)} / ${fmt(need)} — connect to established people to earn the next coin.`;
-    $('tier-note').textContent = `Your tier: ${tierBadge(chain.tierOf(wallet.address))}. ` +
-      'Higher tier = your connections are worth more to others, and your weight rises.';
+const initialOf = (name) => (name?.trim()?.[0] ?? '?').toUpperCase();
+const starsFor = (address) => {
+  const credit = chain.state.creditFor(address);
+  const n = credit >= 3.5 ? 5 : credit >= 2.5 ? 4 : credit >= 1.5 ? 3
+    : credit >= 0.75 ? 2 : credit > 0 ? 1 : 0;
+  return { credit, text: '★'.repeat(n) + '☆'.repeat(5 - n) };
+};
+const wellKnownText = (address) => {
+  const { credit } = starsFor(address);
+  if (credit >= 2) return 'Very well connected — connecting earns a lot';
+  if (credit >= 1) return 'Well connected';
+  if (credit > 0) return 'Getting known';
+  return 'New here — connecting helps them grow';
+};
+function friendlyError(err) {
+  const m = String(err?.message ?? err);
+  if (/already.*connect|duplicate/i.test(m)) return 'You are already connected with this person ✓';
+  if (/insufficient/i.test(m)) return "You don't have that many coins yet.";
+  if (/yourself|self/i.test(m)) return "That's your own link — share it with a friend instead 🙂";
+  if (/wrong password/i.test(m)) return "That password didn't work. Check it and try again.";
+  if (/not a party/i.test(m)) return 'This reply was meant for a different account on a different phone.';
+  return m;
+}
+async function shareLink(url, text, statusEl) {
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Connection Coin', text, url }); return; }
+    catch { /* user closed the share sheet — fall through to copy */ }
   }
+  try {
+    await navigator.clipboard.writeText(url);
+    statusEl.className = 'ok';
+    statusEl.textContent = 'Link copied ✓ Paste it into WhatsApp or a message to your friend.';
+  } catch {
+    statusEl.className = '';
+    statusEl.textContent = `Copy this link and send it to your friend: ${url}`;
+  }
+}
 
-  renderDemoPeople();
+// --- rendering ---
+function render() {
+  const hasAccount = !!wallet;
+  const need = chain.connectionsPerCoin;
+  document.querySelectorAll('.need-num').forEach((el) => { el.textContent = fmt(need); });
+
+  $('unlock-card').hidden = hasAccount || !lockedKeystore;
+  if (lockedKeystore && profile.name) $('unlock-name').textContent = `, ${profile.name}`;
+  $('welcome-card').hidden = hasAccount || !!lockedKeystore;
+  for (const id of ['home-card', 'connect-card', 'practice-card', 'founding-card',
+                    'send-card', 'backup-card'])
+    $(id).hidden = !hasAccount;
+
+  renderInviteBanner();
+  renderAcceptBanner();
+  renderFounding();
+  renderAdvancedStats();
+
+  $('request-btn').disabled = !hasAccount;
+  $('send-btn').disabled = !hasAccount;
+  $('tier1').disabled = !hasAccount || chain.tierOf(wallet.address) >= 1;
+  $('tier2').disabled = !hasAccount || chain.tierOf(wallet.address) >= 2;
+  if (!hasAccount) return;
+
+  if (!hasPostQuantumKeys(wallet)) { // older account: upgrade silently
+    addPostQuantumKeys(wallet); persistWallet();
+  }
+  const balance = chain.balanceOf(wallet.address);
+  const credit = chain.creditOf(wallet.address);
+  const connections = chain.connectionsOf(wallet.address);
+  const badge = chain.foundingBadgeOf(wallet.address);
+
+  $('my-avatar').textContent = profile.name ? initialOf(profile.name) : '🙂';
+  $('my-hello').textContent = profile.name ? `Hello, ${profile.name}!` : 'Hello!';
+  $('my-badge').hidden = !badge;
+  if (badge) $('my-badge').textContent = `🏅 Founding spot #${badge.number} — yours forever`;
+  $('my-connections-line').textContent =
+    `${connections.length} connection${connections.length === 1 ? '' : 's'}` +
+    (chain.isEstablished(wallet.address)
+      ? ' · people can earn by connecting with you ✓'
+      : connections.length ? ' · connect with a few more people so others can earn from you too' : '');
+  $('user-balance').textContent = fmt(balance, 6);
+  const avail = chain.availableBalance(wallet.address);
+  $('available-note').textContent = avail !== balance
+    ? `${fmt(avail, 6)} coins ready to send` : '';
+
+  $('progress-title').textContent =
+    `You need ${fmt(need)} connections to earn 1 coin`;
+  const dotCount = Math.min(10, Math.max(1, Math.ceil(need)));
+  const filled = Math.min(dotCount, Math.floor((credit / need) * dotCount));
+  $('progress-dots').innerHTML = Array.from({ length: dotCount }, (_, i) =>
+    `<span class="dot ${i < filled ? 'filled' : credit > 0 && i === filled ? 'partial' : ''}">🙂</span>`).join('');
+  const pct = Math.min(100, (credit / need) * 100);
+  $('credit-bar').style.width = `${pct}%`;
+  $('progress-bar-wrap').setAttribute('aria-valuenow', String(Math.round(pct)));
+  $('progress-note').textContent = credit > 0
+    ? "You're part-way to your next coin — keep connecting! Well-connected people (more stars) move you further."
+    : balance > 0
+      ? 'Nice — you have earned coins. Connect with more people to earn the next one.'
+      : 'Connect with the practice people below to see this move. 👇';
+
+  $('password-state').textContent = lockedKeystore || sessionPassword
+    ? '🔒 Your account on this phone is protected by a password.'
+    : 'Your account on this phone has no password yet. Anyone holding your phone could open it.';
+
+  // Advanced details
+  $('wallet-address').textContent = wallet.address;
+  $('my-pubkey').textContent = wallet.publicKey;
+  $('my-kem-pubkey').textContent = wallet.kemPublicKey;
+  const tierText = ['open', 'phone-verified ✓', 'ID-verified ✓'][chain.tierOf(wallet.address)];
+  $('wallet-meta').textContent =
+    `Verification: ${tierText} · weight ${fmt(chain.weightOf(wallet.address))} · ` +
+    `${connections.length} connections · ${chain.isEstablished(wallet.address) ? 'established ✓' : 'not established yet'}`;
+  $('tier-note').textContent = `Your verification: ${tierText}. ` +
+    'Higher verification = your connections are worth more to others.';
+
+  renderMyPeople(connections);
+  renderPracticePeople(connections);
+  renderSendOptions(connections);
   renderMints();
   renderChain();
   drawGraph();
 }
 
-function renderDemoPeople() {
-  const el = $('demo-people');
-  if (!demoPeople.length) { el.innerHTML = ''; return; }
-  const connected = wallet ? new Set(chain.connectionsOf(wallet.address)) : new Set();
-  el.innerHTML = demoPeople.map((p) => {
+function renderInviteBanner() {
+  const invite = pendingInvite();
+  const banner = $('invite-banner');
+  if (!invite || replyLink) { banner.hidden = !replyLink; if (!replyLink) return; }
+  else banner.hidden = false;
+  if (!invite) return;
+  const who = invite.name || 'A friend';
+  $('invite-avatar').textContent = initialOf(invite.name);
+  $('invite-avatar').className = 'avatar big' + (invite.address === FOUNDER_ADDRESS ? ' gold' : '');
+  if (wallet && invite.address === wallet.address) {
+    $('invite-title').textContent = 'This is your own connect link';
+    $('invite-text').textContent = 'Share it with a friend — when they tap Yes, you both move closer to earning a coin.';
+    $('invite-accept').hidden = true;
+    return;
+  }
+  $('invite-accept').hidden = false;
+  $('invite-title').textContent = `${who} wants to connect with you`;
+  $('invite-text').textContent = invite.address === FOUNDER_ADDRESS
+    ? 'Edward started Connection Coin. Connecting with him early can earn you a founding badge and bonus coins.'
+    : 'Connecting is free and takes one tap. You both move closer to earning a coin.';
+  $('invite-accept').textContent = wallet ? '✅ Yes, connect' : '✅ Yes — create my free account';
+}
+
+function renderAcceptBanner() {
+  const accept = pendingAccept();
+  $('accept-banner').hidden = !accept;
+  if (!accept) return;
+  const who = accept.name || 'A friend';
+  $('accept-avatar').textContent = initialOf(accept.name);
+  $('accept-title').textContent = `${who} said yes! 🎉`;
+}
+
+function renderFounding() {
+  $('founding-spots').textContent = chain.foundingSpotsRemaining();
+  const badge = wallet ? chain.foundingBadgeOf(wallet.address) : null;
+  $('founding-note').textContent = badge
+    ? `🏅 You hold founding spot #${badge.number}. It stays yours forever.`
+    : chain.foundingCount
+      ? `${chain.foundingCount} founding spot(s) already claimed.`
+      : 'No founding spots claimed yet — the first one could be yours.';
+}
+
+function renderAdvancedStats() {
+  $('stat-difficulty').textContent = fmt(chain.connectionsPerCoin);
+  $('stat-supply').textContent = chain.totalSupply.toLocaleString();
+  $('stat-minted').textContent = chain.connectionMintedSupply.toLocaleString();
+  $('stat-height').textContent = chain.height;
+}
+
+function personCard(address, { button = '' } = {}) {
+  const name = nameOf(address);
+  const isPractice = demoPeople.some((p) => p.wallet.address === address);
+  const { text } = starsFor(address);
+  const count = chain.connectionsOf(address).length;
+  return `<div class="person">
+    <div class="avatar ${address === FOUNDER_ADDRESS ? 'gold' : isPractice ? 'grey' : ''}">${esc(initialOf(name))}</div>
+    <div class="who">
+      <div class="name">${esc(name)} ${isPractice ? '<span class="badge soft">practice</span>' : ''}</div>
+      <div class="stars" aria-label="How well connected">${text}</div>
+      <div class="sub">${wellKnownText(address)} · ${count} connection${count === 1 ? '' : 's'}</div>
+    </div>${button}</div>`;
+}
+
+function renderMyPeople(connections) {
+  $('my-people').innerHTML = connections.length
+    ? connections.map((addr) => personCard(addr, {
+        button: `<button class="ghost" data-send-to="${esc(addr)}">Send coins</button>`,
+      })).join('')
+    : `<p class="empty">No connections yet. Share your link above, or practise with the
+         practice people below — that's the fastest way to see how it works. 👇</p>`;
+  $('my-people').querySelectorAll('[data-send-to]').forEach((btn) => {
+    btn.onclick = () => {
+      $('send-to').value = btn.dataset.sendTo;
+      $('send-card').scrollIntoView({ behavior: 'smooth' });
+      $('send-amount').focus();
+    };
+  });
+}
+
+function renderPracticePeople(connections) {
+  const connected = new Set(connections);
+  const visible = demoPeople.filter((p) =>
+    p.kind !== 'fan' && !/^Fan \d+$/.test(p.name));
+  $('seed-demo').hidden = visible.length > 0;
+  $('demo-people').innerHTML = visible.map((p) => {
     const addr = p.wallet.address;
     const isConn = connected.has(addr);
-    return `<div class="person">
-      <div><strong>${esc(p.name)}</strong> <span class="badge">demo</span><br>
-      <small>${tierBadge(chain.tierOf(addr))} · weight ${fmt(chain.weightOf(addr))} · ` +
-      `${chain.connectionsOf(addr).length} connections · ` +
-      `${chain.isEstablished(addr) ? 'established ✓' : 'not established'} · ` +
-      `credit for connecting: ${fmt(chain.state.creditFor(addr))}</small></div>
-      <button data-connect="${esc(addr)}" ${!wallet || isConn ? 'disabled' : ''}>
-        ${isConn ? 'Connected ✓' : 'Connect'}</button>
-    </div>`;
+    return personCard(addr, {
+      button: `<button class="${isConn ? 'ghost' : 'primary'}" data-connect="${esc(addr)}" ${isConn ? 'disabled' : ''}>
+        ${isConn ? 'Connected ✓' : 'Connect'}</button>`,
+    });
   }).join('');
-  el.querySelectorAll('[data-connect]').forEach((btn) => {
-    btn.onclick = () => connectToDemo(btn.dataset.connect);
+  $('demo-people').querySelectorAll('[data-connect]').forEach((btn) => {
+    btn.onclick = () => connectToPractice(btn.dataset.connect);
   });
+}
+
+function renderSendOptions(connections) {
+  $('send-empty').hidden = connections.length > 0;
+  $('send-form').hidden = connections.length === 0 || !!pendingSend;
+  const select = $('send-to');
+  const previous = select.value;
+  select.innerHTML = connections.map((addr) =>
+    `<option value="${esc(addr)}">${esc(nameOf(addr))}</option>`).join('');
+  if (connections.includes(previous)) select.value = previous;
 }
 
 function renderMints() {
   const mints = chain.mintHistory();
   $('mint-history').innerHTML = mints.length
     ? [...mints].reverse().slice(0, 20).map((m) =>
-      `<div class="tx">🪙 <strong>${m.amount} CC</strong> minted to ${esc(nameOf(m.to))} ` +
+      `<div class="tx">🪙 <strong>${m.amount} CC</strong> earned by ${esc(nameOf(m.to))} ` +
       `<span class="meta">block #${m.block} · ${new Date(m.timestamp).toLocaleString()}</span></div>`).join('')
-    : '<p class="hint">No coins minted by connections yet. Seed the demo community and connect.</p>';
+    : '<p class="hint">No coins earned by connecting yet.</p>';
 }
 
 function renderChain() {
   const txHtml = (tx) => `<div class="tx">${tx.type === 'founder-allocation'
-    ? `🏦 Founder allocation → <code>${esc(short(tx.to))}</code>`
+    ? `🏦 Founder starting coins → ${esc(nameOf(tx.to))}`
     : tx.type === 'connection-mint'
-      ? `🪙 Connection mint → ${esc(nameOf(tx.to))}`
+      ? `🪙 Coin earned by connecting → ${esc(nameOf(tx.to))}`
       : tx.type === 'founding-bonus'
         ? `🏅 Founding bonus → ${esc(nameOf(tx.to))}`
-        : `<code>${esc(short(tx.from))}</code> → <code>${esc(short(tx.to))}</code>`}
+        : `${esc(nameOf(tx.from))} → ${esc(nameOf(tx.to))}`}
     <strong>${fmt(tx.amount, 6)} CC</strong>${tx.memo ? ` · ${esc(tx.memo)}` : ''}</div>`;
   const connHtml = (c) =>
-    `<div class="tx">🤝 ${esc(nameOf(c.a))} ⇄ ${esc(nameOf(c.b))} <span class="meta">mutually signed ✓</span></div>`;
+    `<div class="tx">🤝 ${esc(nameOf(c.a))} ⇄ ${esc(nameOf(c.b))} <span class="meta">both agreed ✓</span></div>`;
   const attHtml = (a) =>
-    `<div class="tx">🪪 ${esc(nameOf(a.address))} → ${tierBadge(a.tier)} <span class="meta">attested ✓</span></div>`;
-
+    `<div class="tx">🪪 ${esc(nameOf(a.address))} verified <span class="meta">✓</span></div>`;
   const refHtml = (r) =>
     `<div class="tx">🔗 ${esc(nameOf(r.invitee))} was invited by ${esc(nameOf(r.referrer))}</div>`;
   const pending = chain.pendingTransactions.length + chain.pendingConnections.length +
     chain.pendingAttestations.length + chain.pendingReferrals.length;
   $('pending-list').innerHTML = pending
-    ? `<div class="block pending"><h3>⏳ Pending (${pending}) — seal a block to confirm</h3>` +
+    ? `<div class="block pending"><h3>⏳ Waiting to be confirmed (${pending})</h3>` +
       chain.pendingConnections.map(connHtml).join('') +
       chain.pendingAttestations.map(attHtml).join('') +
       chain.pendingReferrals.map(refHtml).join('') +
       chain.pendingTransactions.map(txHtml).join('') + '</div>'
     : '';
-
   $('chain').innerHTML = [...chain.chain].reverse().map((b) => `
     <div class="block">
-      <h3>Block #${b.index}${b.index === 0 ? ' (genesis)' : ''}</h3>
+      <h3>Block #${b.index}${b.index === 0 ? ' (the very first)' : ''}</h3>
       <div class="meta">hash <code>${b.hash}</code><br>
-      prev <code>${b.previousHash}</code> · nonce ${b.nonce} · ${new Date(b.timestamp).toLocaleString()}</div>
+      previous <code>${b.previousHash}</code> · ${new Date(b.timestamp).toLocaleString()}</div>
       ${b.attestations.map(attHtml).join('')}
       ${(b.referrals ?? []).map(refHtml).join('')}
       ${b.connections.map(connHtml).join('')}
@@ -181,14 +395,17 @@ function renderChain() {
     </div>`).join('');
 }
 
-// --- connection graph (centrepiece; node size = weight) ---
+// Connection picture (advanced): you in the middle, bigger = better connected.
 function drawGraph() {
   const canvas = $('network');
+  if (!canvas || !$('advanced').open) {
+    $('graph-note').textContent = 'Open Advanced to see the connection picture.';
+    return;
+  }
   const ctx = canvas.getContext('2d');
   const state = chain.state;
   const ids = [...state.adjacency.keys()];
   const weights = state.weights();
-  // Layout: you in the centre (if present), others on a ring sorted by weight.
   const centre = wallet?.address;
   const others = ids.filter((id) => id !== centre)
     .sort((x, y) => (weights.get(y) ?? 0) - (weights.get(x) ?? 0));
@@ -196,11 +413,11 @@ function drawGraph() {
   if (centre && ids.includes(centre)) pos.set(centre, [canvas.width / 2, canvas.height / 2]);
   others.forEach((id, i) => {
     const a = (i / Math.max(others.length, 1)) * Math.PI * 2 - Math.PI / 2;
-    const rx = canvas.width / 2 - 70, ry = canvas.height / 2 - 45;
-    pos.set(id, [canvas.width / 2 + Math.cos(a) * rx, canvas.height / 2 + Math.sin(a) * ry]);
+    pos.set(id, [canvas.width / 2 + Math.cos(a) * (canvas.width / 2 - 70),
+                 canvas.height / 2 + Math.sin(a) * (canvas.height / 2 - 45)]);
   });
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.strokeStyle = '#232a35'; ctx.lineWidth = 1.5;
+  ctx.strokeStyle = '#2a4a3a'; ctx.lineWidth = 1.5;
   for (const id of ids) for (const nb of state.adjacency.get(id)) {
     if (!pos.has(id) || !pos.has(nb)) continue;
     ctx.beginPath(); ctx.moveTo(...pos.get(id)); ctx.lineTo(...pos.get(nb)); ctx.stroke();
@@ -208,154 +425,460 @@ function drawGraph() {
   for (const id of ids) {
     if (!pos.has(id)) continue;
     const [x, y] = pos.get(id);
-    const w = weights.get(id) ?? 0;
-    const r = 7 + Math.min(20, w * 5);
+    const r = 8 + Math.min(20, (weights.get(id) ?? 0) * 5);
     ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fillStyle = id === centre ? '#ffd166'
       : id === FOUNDER_ADDRESS ? '#ff9f43'
-      : chain.isEstablished(id) ? '#00c896' : '#5a6a7a';
+      : chain.isEstablished(id) ? '#00e0a4' : '#5a7a68';
     ctx.fill();
-    ctx.fillStyle = '#c8d3de'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = '#e8f2ec'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
     ctx.fillText(nameOf(id), x, y - r - 5);
-    ctx.fillStyle = '#93a1b0';
-    ctx.fillText(fmt(w, 1), x, y + 4);
   }
   $('graph-note').textContent = ids.length <= 1
-    ? 'Only the founder node exists so far. Create a wallet and seed the demo community.'
-    : `${ids.length} people in the graph · gold = you · orange = founder · teal = established · grey = not established. Numbers are network weight.`;
+    ? 'Only Edward is here so far. Create your account and add the practice people.'
+    : `${ids.length} people · gold = you · orange = Edward · green = well connected. Bigger circles know more people.`;
+}
+$('advanced').addEventListener('toggle', drawGraph);
+
+// --- account: create / unlock / persist ---
+async function persistWallet() {
+  if (!wallet) return;
+  if (sessionPassword) {
+    lockedKeystore = await encryptWallet(wallet, sessionPassword);
+    save(K.walletEnc, lockedKeystore);
+    save(K.wallet, null);
+  } else if (!lockedKeystore) {
+    save(K.wallet, wallet);
+  }
+}
+async function afterAccountReady(statusEl, message) {
+  render();
+  if (statusEl && message) { statusEl.className = 'ok'; statusEl.textContent = message; }
+  await processPendingDone();
+  if (pendingInvite() && wallet && pendingInvite().address !== wallet.address)
+    await acceptInvite();
 }
 
-// --- demo community (simulated, labelled) ---
-async function seedDemo() {
-  const status = $('demo-status');
-  status.textContent = 'Seeding demo community…';
-  if (!demoAttestor) {
-    demoAttestor = await createWallet();
-    save('connection-coin-demo-attestor-v3', demoAttestor);
-    if (chain.height === 0 && !chain.trustedAttestors.has(demoAttestor.address)) {
-      chain = freshChain(); saveChain();
-    }
-  }
-  if (!chain.trustedAttestors.has(demoAttestor.address)) {
-    status.textContent = 'This chain predates the demo attestor — Reset the chain, then seed again.';
+$('create-account').onclick = async () => {
+  const status = $('signup-status');
+  const password = $('signup-password').value;
+  if (password && password.length < 8) {
+    status.className = 'err';
+    status.textContent = 'Your password needs at least 8 characters — or leave it empty for now.';
     return;
   }
-  const names = ['Amina', 'Brian', 'Chao', 'Diana', 'Eli', 'Fatima', 'George', 'Hana'];
-  const community = [];
-  for (const name of names) community.push({ name, wallet: await createWallet() });
-  const celeb = { name: '⭐ Demo Celebrity', wallet: await createWallet() };
-  const fans = [];
-  for (let i = 0; i < 12; i++) fans.push({ name: `Fan ${i + 1}`, wallet: await createWallet() });
-  demoPeople = [...community, celeb, ...fans];
-  save('connection-coin-demo-people-v3', demoPeople);
-
-  for (const p of community)
-    await chain.addAttestation(await createSignedAttestation(p.wallet, 1, demoAttestor));
-  await chain.addAttestation(await createSignedAttestation(celeb.wallet, 2, demoAttestor));
-  chain.sealBlock();
-
-  const link = async (x, y) =>
-    chain.addConnection(await createSignedConnection(x.wallet, y.wallet));
-  for (let i = 0; i < community.length; i++) {
-    await link(community[i], community[(i + 1) % community.length]);
-    await link(community[i], community[(i + 2) % community.length]);
-  }
-  for (let i = 0; i < fans.length; i++) await link(fans[i], fans[(i + 1) % fans.length]);
-  for (const f of fans) await link(celeb, f);
-  for (const p of community) await link(celeb, p);
-  chain.sealBlock();
-  saveChain(); $('copy-invite').onclick = async () => {
-  const link = `${location.origin}${location.pathname}?ref=${wallet.address}`;
-  await navigator.clipboard?.writeText(link).catch(() => {});
-  $('invite-status').textContent = `Invite link copied: ${link}`;
-};
-$('declare-referral').onclick = async () => {
-  const status = $('invite-status');
+  $('create-account').disabled = true;
+  status.className = ''; status.textContent = 'Creating your account…';
   try {
-    await chain.addReferral(await createSignedReferral(wallet, pendingReferrer()));
-    chain.sealBlock(); saveChain();
-    localStorage.removeItem('connection-coin-pending-referrer');
-    render();
-    status.textContent = 'Referrer declared on-chain ✓ They earn 0.5 credit when you become established.';
-  } catch (err) { status.textContent = err.message; }
-};
-$('export-keystore').onclick = async () => {
-  const password = prompt('Keystore password (min 8 characters) — you will need it to import:');
-  if (!password) return;
-  try {
-    download('connection-coin-keystore.json', await encryptWallet(wallet, password));
-    $('invite-status').textContent = 'Encrypted keystore downloaded ✓ (AES-256-GCM + PBKDF2)';
-  } catch (err) { alert(err.message); }
-};
-$('import-keystore').onchange = async (e) => {
-  try {
-    const password = prompt('Keystore password:');
-    if (!password) return;
-    wallet = await decryptWallet(JSON.parse(await e.target.files[0].text()), password);
-    save('connection-coin-wallet-v3', wallet); render();
-  } catch (err) { alert(err.message); }
-};
-$('encrypt-form').onsubmit = async (e) => {
-  e.preventDefault();
-  const status = $('crypto-status');
-  try {
-    const payload = await encryptForRecipient(
-      $('peer-kem-pubkey').value.trim(), $('encrypt-msg').value.trim());
-    download('encrypted-request.json', payload);
-    status.className = 'ok';
-    status.textContent = 'Encrypted with ML-KEM-768 ✓ Only their secret key can open it.';
-  } catch (err) { status.className = 'err'; status.textContent = err.message; }
-};
-$('decrypt-request').onchange = async (e) => {
-  const status = $('crypto-status');
-  try {
-    if (!wallet?.kemSecretKey) throw new Error('Create a wallet first');
-    const plain = await decryptWithKem(
-      wallet.kemSecretKey, JSON.parse(await e.target.files[0].text()));
-    status.className = 'ok'; status.textContent = `🔓 Decrypted: ${plain}`;
-  } catch (err) { status.className = 'err'; status.textContent = 'Decryption failed — wrong key or tampered file.'; }
-};
-
-render();
-  status.textContent = 'Demo community seeded ✓ Now connect to people below to mint.';
-}
-
-async function connectToDemo(address) {
-  const person = demoPeople.find((p) => p.wallet.address === address);
-  const status = $('connect-status');
-  try {
-    const event = await createSignedConnection(wallet, person.wallet);
-    const preview = await chain.addConnection(event);
-    chain.sealBlock();
-    saveChain(); render();
-    const credit = Math.max(preview.creditA, preview.creditB);
-    status.className = 'ok';
-    status.textContent = `Connected to ${person.name} (demo countersignature) ✓ Earned ${fmt(credit)} minting credit. Balance: ${fmt(chain.balanceOf(wallet.address), 6)} CC.`;
+    profile = { name: $('signup-name').value.trim().slice(0, 30) };
+    save(K.profile, profile);
+    wallet = await createWallet();
+    sessionPassword = password || null;
+    lockedKeystore = null;
+    await persistWallet();
+    $('signup-password').value = '';
+    await afterAccountReady($('home-status'),
+      `🎉 Welcome${profile.name ? `, ${profile.name}` : ''}! Your account is ready. ` +
+      'Now connect with people below to earn your first coin.');
+    $('home-card').scrollIntoView({ behavior: 'smooth' });
   } catch (err) {
-    status.className = 'err'; status.textContent = err.message;
+    status.className = 'err'; status.textContent = friendlyError(err);
+  } finally { $('create-account').disabled = false; }
+};
+
+$('unlock-btn').onclick = async () => {
+  const status = $('unlock-status');
+  try {
+    wallet = await decryptWallet(lockedKeystore, $('unlock-password').value);
+    sessionPassword = $('unlock-password').value;
+    $('unlock-password').value = '';
+    await afterAccountReady($('home-status'), 'Welcome back! 👋');
+  } catch (err) { status.textContent = friendlyError(err); }
+};
+$('unlock-password').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('unlock-btn').click();
+});
+
+// --- connecting via links (signing happens behind the scenes) ---
+async function declareReferralIfAny() {
+  const ref = pendingReferrer();
+  if (!wallet || !ref || ref === wallet.address) return;
+  if (chain.state.referrals.has(wallet.address) || chain.isEstablished(wallet.address)) return;
+  try {
+    await chain.addReferral(await createSignedReferral(wallet, ref));
+    chain.sealBlock(); saveChain();
+    localStorage.removeItem(K.pendingReferrer);
+  } catch { /* already declared or too late — nothing the user must fix */ }
+}
+
+async function acceptInvite() {
+  const invite = pendingInvite();
+  const status = $('invite-status');
+  if (!invite) return;
+  if (!wallet) {
+    $('welcome-card').hidden = lockedKeystore ? true : false;
+    (lockedKeystore ? $('unlock-card') : $('welcome-card'))
+      .scrollIntoView({ behavior: 'smooth' });
+    status.className = '';
+    status.textContent = lockedKeystore
+      ? 'Open your account first, then tap Yes again.'
+      : 'Create your free account below — it takes one tap — and we will finish connecting you.';
+    return;
+  }
+  if (invite.address === wallet.address) { render(); return; }
+  if (chain.connectionsOf(wallet.address).includes(invite.address)) {
+    status.className = 'ok';
+    status.textContent = `You are already connected with ${invite.name || 'this person'} ✓`;
+    save(K.pendingInvite, null);
+    return;
+  }
+  try {
+    await declareReferralIfAny();
+    if (!invite.publicKey) {
+      // Address-only invite: joining + referral recorded; the connection
+      // itself needs their full connect link.
+      save(K.pendingInvite, null); render();
+      $('home-status').className = 'ok';
+      $('home-status').textContent =
+        `You're in! 🎉 Ask ${invite.name || 'your friend'} to send their connect link ` +
+        'so you can finish connecting and start earning.';
+      return;
+    }
+    // Sign my half now; their tap on the reply link signs theirs. The user
+    // never sees a key, a file, or the word "signature".
+    const event = new ConnectionEvent({
+      a: wallet.address, b: invite.address,
+      publicKeyA: wallet.publicKey, publicKeyB: invite.publicKey,
+    });
+    await signConnection(event, wallet);
+    if (invite.name) { contacts[invite.address] = invite.name; save(K.contacts, contacts); }
+    replyLink = `${location.origin}${location.pathname}?accept=` +
+      encodePayload({ n: myName(), e: event.toJSON() });
+    save(K.pendingInvite, null);
+    $('invite-title').textContent = 'Almost done! 🎉';
+    $('invite-text').textContent =
+      `You said yes to ${invite.name || 'your friend'}. Send the reply back and ` +
+      'you will be connected.';
+    $('invite-accept').hidden = true;
+    $('invite-reply').hidden = false;
+    $('invite-banner').hidden = false;
+    status.textContent = '';
+    render();
+    $('invite-banner').hidden = false; // render() hides it without an invite
+  } catch (err) {
+    status.className = 'err'; status.textContent = friendlyError(err);
+  }
+}
+$('invite-accept').onclick = acceptInvite;
+$('invite-dismiss').onclick = () => {
+  save(K.pendingInvite, null); replyLink = null;
+  $('invite-reply').hidden = true; render();
+};
+$('invite-reply-share').onclick = () =>
+  shareLink(replyLink, `I said yes! Tap this to finish connecting us on Connection Coin.`,
+    $('invite-status'));
+$('invite-reply-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(replyLink);
+    $('invite-status').className = 'ok';
+    $('invite-status').textContent = 'Reply link copied ✓ Send it back to your friend.';
+  } catch { $('invite-status').textContent = `Copy this reply link: ${replyLink}`; }
+};
+
+$('accept-finish').onclick = async () => {
+  const accept = pendingAccept();
+  const status = $('accept-status');
+  if (!accept) return;
+  if (!wallet) {
+    status.className = '';
+    status.textContent = lockedKeystore
+      ? 'Open your account first, then tap Finish connecting.'
+      : 'Create your free account below first, then tap Finish connecting.';
+    (lockedKeystore ? $('unlock-card') : $('welcome-card'))
+      .scrollIntoView({ behavior: 'smooth' });
+    return;
+  }
+  try {
+    const event = ConnectionEvent.fromJSON(accept.event);
+    const other = event.a === wallet.address ? event.b : event.a;
+    if (accept.name) { contacts[other] = accept.name; save(K.contacts, contacts); }
+    const before = chain.balanceOf(wallet.address);
+    await signConnection(event, wallet);       // my half, behind the scenes
+    await chain.addConnection(event);
+    chain.sealBlock(); saveChain();
+    save(K.pendingAccept, null);
+    const earned = chain.balanceOf(wallet.address) - before;
+    render();
+    $('home-status').className = 'ok';
+    $('home-status').textContent = earned > 0
+      ? `🤝 Connected with ${accept.name || 'your friend'} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
+      : `🤝 Connected with ${accept.name || 'your friend'}! Keep connecting to earn your first coin.`;
+    $('home-card').scrollIntoView({ behavior: 'smooth' });
+  } catch (err) {
+    status.className = 'err'; status.textContent = friendlyError(err);
+  }
+};
+$('accept-dismiss').onclick = () => { save(K.pendingAccept, null); render(); };
+
+// A "done" link carries the fully-agreed connection back to the first person.
+async function processPendingDone() {
+  const done = load(K.pendingDone);
+  if (!done || !wallet) return;
+  save(K.pendingDone, null);
+  try {
+    const event = ConnectionEvent.fromJSON(done.event);
+    const other = event.a === wallet.address ? event.b : event.a;
+    if (done.name) { contacts[other] = done.name; save(K.contacts, contacts); }
+    if (chain.connectionsOf(wallet.address).includes(other)) return;
+    const before = chain.balanceOf(wallet.address);
+    await chain.addConnection(event);
+    chain.sealBlock(); saveChain(); render();
+    const earned = chain.balanceOf(wallet.address) - before;
+    $('home-status').className = 'ok';
+    $('home-status').textContent = earned > 0
+      ? `🤝 You are now connected with ${done.name || 'your friend'} — and you earned ${fmt(earned, 6)} coin(s)! 🎉`
+      : `🤝 You are now connected with ${done.name || 'your friend'}!`;
+  } catch { /* stale or meant for another account — stay quiet */ }
+}
+
+function myConnectLink() {
+  return `${location.origin}${location.pathname}?connect=` +
+    encodePayload({ n: myName(), a: wallet.address, p: wallet.publicKey }) +
+    `&ref=${wallet.address}`;
+}
+$('share-link').onclick = () => shareLink(myConnectLink(),
+  `${myName()} wants to connect with you on Connection Coin — tap Yes and you both earn towards a coin.`,
+  $('share-status'));
+$('copy-link').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(myConnectLink());
+    $('share-status').className = 'ok';
+    $('share-status').textContent = 'Your link is copied ✓ Paste it into WhatsApp or a message.';
+  } catch { $('share-status').textContent = `Copy your link: ${myConnectLink()}`; }
+};
+
+// --- practice people (simulated, clearly labelled) ---
+async function seedDemo() {
+  const status = $('demo-status');
+  status.className = ''; status.textContent = 'Adding practice people…';
+  $('seed-demo').disabled = true;
+  try {
+    if (!demoAttestor) {
+      demoAttestor = await createWallet();
+      save(K.demoAttestor, demoAttestor);
+      if (chain.height === 0 && !chain.trustedAttestors.has(demoAttestor.address)) {
+        chain = freshChain(); saveChain();
+      }
+    }
+    if (!chain.trustedAttestors.has(demoAttestor.address))
+      throw new Error('This phone has older records. Open Advanced and tap "Reset everything", then try again.');
+    const names = ['Amina', 'Brian', 'Chao', 'Diana', 'Eli', 'Fatima', 'George', 'Hana'];
+    const community = [];
+    for (const name of names)
+      community.push({ name, wallet: await createWallet(), kind: 'practice' });
+    const celeb = { name: '⭐ Celebrity', wallet: await createWallet(), kind: 'celebrity' };
+    const fans = [];
+    for (let i = 0; i < 12; i++)
+      fans.push({ name: `Fan ${i + 1}`, wallet: await createWallet(), kind: 'fan' });
+    demoPeople = [...community, celeb, ...fans];
+    save(K.demoPeople, demoPeople);
+
+    for (const p of community)
+      await chain.addAttestation(await createSignedAttestation(p.wallet, 1, demoAttestor));
+    await chain.addAttestation(await createSignedAttestation(celeb.wallet, 2, demoAttestor));
+    chain.sealBlock();
+    const link = async (x, y) =>
+      chain.addConnection(await createSignedConnection(x.wallet, y.wallet));
+    for (let i = 0; i < community.length; i++) {
+      await link(community[i], community[(i + 1) % community.length]);
+      await link(community[i], community[(i + 2) % community.length]);
+    }
+    for (let i = 0; i < fans.length; i++) await link(fans[i], fans[(i + 1) % fans.length]);
+    for (const f of fans) await link(celeb, f);
+    for (const p of community) await link(celeb, p);
+    chain.sealBlock(); saveChain(); render();
+    status.className = 'ok';
+    status.textContent = 'Practice people are here ✓ Tap Connect on someone to try it.';
+  } catch (err) {
+    status.className = 'err'; status.textContent = friendlyError(err);
+  } finally { $('seed-demo').disabled = false; }
+}
+$('seed-demo').onclick = seedDemo;
+
+async function connectToPractice(address) {
+  const person = demoPeople.find((p) => p.wallet.address === address);
+  const status = $('demo-status');
+  try {
+    const before = chain.balanceOf(wallet.address);
+    await chain.addConnection(await createSignedConnection(wallet, person.wallet));
+    chain.sealBlock(); saveChain(); render();
+    const earned = chain.balanceOf(wallet.address) - before;
+    status.className = 'ok';
+    status.textContent = earned > 0
+      ? `🎉 Connected with ${person.name} — you earned ${fmt(earned, 6)} coin(s)! Your balance is now ${fmt(chain.balanceOf(wallet.address), 6)} coins.`
+      : `🤝 Connected with ${person.name}! Watch the dots at the top — you are closer to a coin.`;
+    $('home-card').scrollIntoView({ behavior: 'smooth' });
+  } catch (err) {
+    status.className = 'err'; status.textContent = friendlyError(err);
   }
 }
 
-// --- actions ---
-$('create-wallet').onclick = async () => {
-  wallet = await createWallet();
-  save('connection-coin-wallet-v3', wallet); render();
+// --- send coins: pick a person, type amount, confirm ---
+$('send-form').onsubmit = (e) => {
+  e.preventDefault();
+  const status = $('send-status');
+  const to = $('send-to').value;
+  const amount = Number($('send-amount').value);
+  if (!to) { status.className = 'err'; status.textContent = 'Choose who to send to.'; return; }
+  if (!(amount > 0)) { status.className = 'err'; status.textContent = 'Type how many coins to send.'; return; }
+  if (amount > chain.availableBalance(wallet.address)) {
+    status.className = 'err';
+    status.textContent = `You have ${fmt(chain.availableBalance(wallet.address), 6)} coins ready to send.`;
+    return;
+  }
+  pendingSend = { to, name: nameOf(to), amount, memo: $('send-memo').value.trim() };
+  $('send-confirm-text').textContent =
+    `Send ${fmt(amount, 6)} coin(s) to ${pendingSend.name}?`;
+  $('send-form').hidden = true;
+  $('send-confirm').hidden = false;
+  status.textContent = '';
 };
+$('send-no').onclick = () => {
+  pendingSend = null;
+  $('send-confirm').hidden = true;
+  render();
+};
+$('send-yes').onclick = async () => {
+  const status = $('send-status');
+  if (!pendingSend) return;
+  $('send-yes').disabled = true;
+  try {
+    const tx = await createSignedTransaction(
+      wallet, pendingSend.to, pendingSend.amount, { memo: pendingSend.memo });
+    await chain.addTransaction(tx);
+    chain.sealBlock(); saveChain();
+    status.className = 'ok';
+    status.textContent = `✅ Sent ${fmt(pendingSend.amount, 6)} coin(s) to ${pendingSend.name}.`;
+    pendingSend = null;
+    $('send-confirm').hidden = true;
+    $('send-form').reset();
+    render();
+  } catch (err) {
+    status.className = 'err'; status.textContent = friendlyError(err);
+  } finally { $('send-yes').disabled = false; }
+};
+
+// --- save / restore account file ---
+$('save-account').onclick = async () => {
+  const status = $('backup-status');
+  if (sessionPassword) {
+    download('connection-coin-account.json', await encryptWallet(wallet, sessionPassword));
+    status.className = 'ok';
+    status.textContent = '✅ Account file saved. It opens with your account password. Keep it somewhere private.';
+  } else {
+    $('backup-password-row').hidden = false;
+    status.className = '';
+    status.textContent = 'Choose a password for the file, then tap "Save the file".';
+    $('backup-password').focus();
+  }
+};
+$('backup-confirm').onclick = async () => {
+  const status = $('backup-status');
+  const password = $('backup-password').value;
+  if (password.length < 8) {
+    status.className = 'err';
+    status.textContent = 'The password needs at least 8 characters.';
+    return;
+  }
+  download('connection-coin-account.json', await encryptWallet(wallet, password));
+  $('backup-password').value = '';
+  $('backup-password-row').hidden = true;
+  status.className = 'ok';
+  status.textContent = '✅ Account file saved. Remember its password — without it, the file cannot be opened.';
+};
+
+async function handleRestoreFile(file, rowId, statusEl) {
+  try {
+    const data = JSON.parse(await file.text());
+    if (data?.format === 'connection-coin-keystore-v1') {
+      pendingRestore = { data, rowId };
+      $(rowId).hidden = false;
+      $(rowId).querySelector('input').focus();
+      statusEl.className = '';
+      statusEl.textContent = 'That file is protected. Type its password to open it.';
+    } else if (data?.address && data?.privateKeyJwk) {
+      await adoptWallet(data, null);
+      statusEl.className = 'ok';
+      statusEl.textContent = '✅ Account opened on this phone.';
+    } else {
+      throw new Error('That file is not a Connection Coin account file.');
+    }
+  } catch (err) {
+    statusEl.className = 'err'; statusEl.textContent = friendlyError(err);
+  }
+}
+async function adoptWallet(restored, password) {
+  wallet = restored;
+  sessionPassword = password;
+  lockedKeystore = null;
+  if (!hasPostQuantumKeys(wallet)) addPostQuantumKeys(wallet);
+  await persistWallet();
+  await afterAccountReady($('home-status'), '✅ Your account is open on this phone.');
+}
+async function confirmRestore(passwordInputId, rowId, statusEl) {
+  if (!pendingRestore) return;
+  try {
+    const restored = await decryptWallet(pendingRestore.data, $(passwordInputId).value);
+    const password = $(passwordInputId).value;
+    $(passwordInputId).value = '';
+    $(rowId).hidden = true;
+    pendingRestore = null;
+    await adoptWallet(restored, password);
+    statusEl.className = 'ok';
+    statusEl.textContent = '✅ Account opened on this phone.';
+  } catch (err) {
+    statusEl.className = 'err'; statusEl.textContent = friendlyError(err);
+  }
+}
+$('restore-file-welcome').onchange = (e) =>
+  e.target.files[0] && handleRestoreFile(e.target.files[0], 'restore-password-row', $('signup-status'));
+$('restore-confirm').onclick = () =>
+  confirmRestore('restore-password', 'restore-password-row', $('signup-status'));
+$('restore-file').onchange = (e) =>
+  e.target.files[0] && handleRestoreFile(e.target.files[0], 'restore-password-row-2', $('backup-status'));
+$('restore-confirm-2').onclick = () =>
+  confirmRestore('restore-password-2', 'restore-password-row-2', $('backup-status'));
+
+$('set-password-btn').onclick = async () => {
+  const status = $('set-password-status');
+  const password = $('set-password').value;
+  if (password.length < 8) {
+    status.className = 'err';
+    status.textContent = 'Your password needs at least 8 characters.';
+    return;
+  }
+  sessionPassword = password;
+  await persistWallet(); // stores encrypted, removes the plain copy
+  $('set-password').value = '';
+  render();
+  status.className = 'ok';
+  status.textContent = '🔒 Done. Next time, this phone will ask for your password. Do not forget it!';
+};
+
+// --- advanced tools (unchanged behaviour, technical words allowed here) ---
 $('copy-address').onclick = () => navigator.clipboard?.writeText(wallet.address);
 $('export-wallet').onclick = () => download('connection-coin-wallet.json', wallet);
 $('forget-wallet').onclick = () => {
-  if (confirm('Forget this wallet? Export it first or its coins are lost forever.')) {
-    wallet = null; save('connection-coin-wallet-v3', null); render();
+  if (confirm('Remove your account from this phone? If you have not saved your account file, your coins are gone forever.')) {
+    wallet = null; sessionPassword = null; lockedKeystore = null;
+    save(K.wallet, null); save(K.walletEnc, null);
+    render();
   }
 };
 $('import-wallet').onchange = async (e) => {
-  try {
-    const data = JSON.parse(await e.target.files[0].text());
-    if (!data.address || !data.privateKeyJwk) throw new Error('Not a Connection Coin wallet file');
-    wallet = data; save('connection-coin-wallet-v3', wallet); render();
-  } catch (err) { alert(err.message); }
+  if (e.target.files[0])
+    await handleRestoreFile(e.target.files[0], 'restore-password-row-2', $('backup-status'));
 };
-$('seed-demo').onclick = () => seedDemo().catch((err) => { $('demo-status').textContent = err.message; });
 
 $('request-form').onsubmit = async (e) => {
   e.preventDefault();
@@ -368,60 +891,82 @@ $('request-form').onsubmit = async (e) => {
     await signConnection(event, wallet);
     download('connection-request.json', event.toJSON());
     status.className = 'ok';
-    status.textContent = 'Request signed ✓ Send the JSON to them; they import & countersign to complete the connection. (Demo-community connections are hybrid ECDSA+ML-DSA; manual requests stay ECDSA-only until both sides exchange ML-DSA keys.)';
-  } catch (err) { status.className = 'err'; status.textContent = err.message; }
+    status.textContent = 'Request signed ✓ Send the file to them; they open it here to countersign.';
+  } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
 };
 $('import-request').onchange = async (e) => {
   const status = $('connect-status');
   try {
-    if (!wallet) throw new Error('Create a wallet first');
+    if (!wallet) throw new Error('Create your account first');
     const event = ConnectionEvent.fromJSON(JSON.parse(await e.target.files[0].text()));
-    await signConnection(event, wallet); // countersign (throws if not a party)
-    const preview = await chain.addConnection(event);
+    await signConnection(event, wallet);
+    await chain.addConnection(event);
     chain.sealBlock(); saveChain(); render();
     status.className = 'ok';
-    status.textContent = `Connection confirmed & sealed ✓ Credit earned: ${fmt(Math.max(preview.creditA, preview.creditB))}.`;
-  } catch (err) { status.className = 'err'; status.textContent = err.message; }
+    status.textContent = 'Connection confirmed ✓';
+  } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
 };
 
-async function demoTier(tier) {
-  const status = $('connect-status');
+$('encrypt-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const status = $('crypto-status');
+  try {
+    const payload = await encryptForRecipient(
+      $('peer-kem-pubkey').value.trim(), $('encrypt-msg').value.trim());
+    download('encrypted-request.json', payload);
+    status.className = 'ok';
+    status.textContent = 'Encrypted ✓ Only their secret key can open it.';
+  } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
+};
+$('decrypt-request').onchange = async (e) => {
+  const status = $('crypto-status');
+  try {
+    if (!wallet?.kemSecretKey) throw new Error('Create your account first');
+    const plain = await decryptWithKem(
+      wallet.kemSecretKey, JSON.parse(await e.target.files[0].text()));
+    status.className = 'ok'; status.textContent = `🔓 Decrypted: ${plain}`;
+  } catch { status.className = 'err'; status.textContent = 'Decryption failed — wrong key or tampered file.'; }
+};
+
+async function practiceTier(tier) {
+  const status = $('tier-note');
   try {
     if (!demoAttestor) {
       demoAttestor = await createWallet();
-      save('connection-coin-demo-attestor-v3', demoAttestor);
+      save(K.demoAttestor, demoAttestor);
     }
     if (!chain.trustedAttestors.has(demoAttestor.address))
-      throw new Error('Seed the demo community first (it sets up the demo attestor), or reset the chain.');
+      throw new Error('Add the practice people first (that sets up practice verification), or reset in Advanced.');
     await chain.addAttestation(await createSignedAttestation(wallet, tier, demoAttestor));
     chain.sealBlock(); saveChain(); render();
-    status.className = 'ok';
-    status.textContent = `Demo Tier ${tier} attestation recorded ✓ (production: signed by a KYC provider, no documents stored)`;
-  } catch (err) { status.className = 'err'; status.textContent = err.message; }
+    $('tier-note').className = 'ok';
+    $('tier-note').textContent =
+      `Practice verification recorded ✓ (in real life a verification company signs this — no documents are stored)`;
+  } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
 }
-$('tier1').onclick = () => demoTier(1);
-$('tier2').onclick = () => demoTier(2);
+$('tier1').onclick = () => practiceTier(1);
+$('tier2').onclick = () => practiceTier(2);
 
 $('seal').onclick = () => {
   try {
     const block = chain.sealBlock();
     saveChain(); render();
-    $('seal-status').textContent = `Block #${block.index} sealed (nonce ${block.nonce}). Sealing pays nothing — connections mint.`;
-  } catch (err) { $('seal-status').textContent = err.message; }
+    $('seal-status').textContent = `Block #${block.index} sealed. Sealing pays nothing — connections earn.`;
+  } catch (err) { $('seal-status').textContent = friendlyError(err); }
 };
-$('send-form').onsubmit = async (e) => {
+$('send-address-form').onsubmit = async (e) => {
   e.preventDefault();
-  const status = $('send-status');
+  const status = $('send-address-status');
   try {
     const tx = await createSignedTransaction(
       wallet, $('recipient').value.trim(), Number($('amount').value),
       { memo: $('memo').value.trim() });
     await chain.addTransaction(tx);
-    saveChain(); render();
+    chain.sealBlock(); saveChain(); render();
     status.className = 'ok';
-    status.textContent = 'Signed & queued ✓ Seal a block to confirm it.';
+    status.textContent = 'Sent and confirmed ✓';
     e.target.reset();
-  } catch (err) { status.className = 'err'; status.textContent = err.message; }
+  } catch (err) { status.className = 'err'; status.textContent = friendlyError(err); }
 };
 
 $('validate').onclick = async () => {
@@ -429,12 +974,12 @@ $('validate').onclick = async () => {
   const el = $('chain-status');
   el.className = valid ? 'ok' : 'err';
   el.textContent = valid
-    ? `✓ Chain valid — ${chain.chain.length} blocks; every signature, connection, mint and balance recomputed and checked.`
-    : `✗ Invalid chain: ${errors.join(' · ')}`;
+    ? `✓ Everything checks out — ${chain.chain.length} blocks; every agreement, coin and balance recomputed and verified.`
+    : `✗ Something is wrong: ${errors.join(' · ')}`;
 };
 $('tamper').onclick = async () => {
   const target = chain.chain.find((b) => b.transactions.some((t) => t.type === 'connection-mint'));
-  if (!target) { $('chain-status').textContent = 'Mint a coin by connecting first, then tamper with it.'; return; }
+  if (!target) { $('chain-status').textContent = 'Earn a coin by connecting first, then try tampering.'; return; }
   const tx = target.transactions.find((t) => t.type === 'connection-mint');
   const original = tx.amount;
   tx.amount = original * 100;
@@ -442,11 +987,11 @@ $('tamper').onclick = async () => {
   const { valid, errors } = await chain.validate();
   $('chain-status').className = 'err';
   $('chain-status').textContent =
-    `😈 Changed a ${original} CC connection mint to ${tx.amount} CC in block #${target.index}. Validation says: ${valid ? 'valid?!' : errors.join(' · ')} — restoring…`;
+    `😈 Changed an earned ${original} CC to ${tx.amount} CC. Checking says: ${valid ? 'valid?!' : errors.join(' · ')} — putting it back…`;
   setTimeout(() => {
     tx.amount = original; render();
     $('chain-status').className = 'ok';
-    $('chain-status').textContent = 'Restored. Mints are recomputed from connections, so forged coins do not validate.';
+    $('chain-status').textContent = 'Put back. Earned coins are recomputed from connections, so fake coins never pass the check.';
   }, 4000);
 };
 $('export-chain').onclick = () => download('connection-coin-chain.json', chain.toJSON());
@@ -454,19 +999,20 @@ $('import-chain').onchange = async (e) => {
   try {
     const imported = Blockchain.fromJSON(JSON.parse(await e.target.files[0].text()));
     if (imported.founderAddress !== FOUNDER_ADDRESS)
-      throw new Error('Refusing chain: founder address does not match the pinned founder (different chain/fork).');
+      throw new Error('Refusing: this record belongs to a different Connection Coin (founder does not match).');
     const { valid, errors } = await imported.validate();
-    if (!valid) throw new Error(`Refusing invalid chain: ${errors.join(' · ')}`);
+    if (!valid) throw new Error(`Refusing damaged record: ${errors.join(' · ')}`);
     chain = imported; saveChain(); render();
-    $('chain-status').className = 'ok'; $('chain-status').textContent = 'Chain imported & validated ✓';
-  } catch (err) { $('chain-status').className = 'err'; $('chain-status').textContent = err.message; }
+    $('chain-status').className = 'ok'; $('chain-status').textContent = 'Record imported and checked ✓';
+  } catch (err) { $('chain-status').className = 'err'; $('chain-status').textContent = friendlyError(err); }
 };
 $('reset-chain').onclick = () => {
-  if (confirm('Reset to a fresh genesis block? Export first if you want to keep this chain.')) {
+  if (confirm('Start completely fresh on this phone? Practice people and records here will be cleared.')) {
     chain = freshChain();
-    demoPeople = []; save('connection-coin-demo-people-v3', null);
+    demoPeople = []; save(K.demoPeople, null);
     saveChain(); render();
   }
 };
 
 render();
+if (wallet) processPendingDone();
