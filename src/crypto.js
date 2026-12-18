@@ -1,6 +1,8 @@
 // Connection Coin cryptography — zero dependencies, browser + Node.
 // SHA-256 is a pure-JS implementation (sync, so mining/validation stay simple);
 // ECDSA keypairs/sign/verify use the platform WebCrypto API.
+import { ml_kem768 } from './vendor/noble-post-quantum/ml-kem.js';
+import { ml_dsa65 } from './vendor/noble-post-quantum/ml-dsa.js';
 
 const K = [
   0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -60,13 +62,17 @@ const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 export const addressFromPublicKey = (publicKeyB64) => 'CC' + sha256(publicKeyB64).slice(0, 40);
 
-/** Create an ECDSA P-256 wallet. Private key is exported as JWK for local storage/export. */
+/** Create a hybrid wallet: ECDSA P-256 (address derived from it, unchanged
+ *  since v2) + ML-DSA-65 signing keys + ML-KEM-768 encryption keys (v3.1).
+ *  Private/secret keys are exported for local storage/export — encrypt the
+ *  export with encryptWallet() before sharing or backing up. */
 export async function createWallet() {
   const pair = await subtle().generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
   const publicKey = b64(await subtle().exportKey('spki', pair.publicKey));
   const privateKeyJwk = await subtle().exportKey('jwk', pair.privateKey);
-  return { address: addressFromPublicKey(publicKey), publicKey, privateKeyJwk };
+  return addPostQuantumKeys(
+    { address: addressFromPublicKey(publicKey), publicKey, privateKeyJwk });
 }
 
 export async function importPrivateKey(jwk) {
@@ -89,4 +95,140 @@ export async function verify(publicKeyB64, signatureB64, data) {
       { name: 'ECDSA', hash: 'SHA-256' }, key, unb64(signatureB64),
       new TextEncoder().encode(data));
   } catch { return false; }
+}
+
+// ---------------------------------------------------------------------------
+// v3.1 — Post-quantum hybrid crypto.
+// Primitives are vendored @noble/post-quantum (MIT) — see src/vendor/README.md.
+// We do NOT hand-roll lattice crypto. Hybrid = classical ECDSA P-256 AND
+// ML-DSA-65 (FIPS 204) signatures; BOTH must verify, so security holds if
+// either scheme holds. ML-KEM-768 (FIPS 203) encapsulates a shared secret
+// that keys AES-256-GCM for encrypted connection requests / private payloads.
+// SHA-256 chain hashing is retained: 256-bit hash gives ~128-bit security
+// against Grover's algorithm, which is sufficient; addresses unchanged.
+// ---------------------------------------------------------------------------
+
+export const PQ_SIGNATURE_ALG = 'ML-DSA-65';
+export const PQ_KEM_ALG = 'ML-KEM-768';
+
+/** Chunked base64 (PQ keys/signatures are kilobytes — spread would overflow). */
+export function bytesToB64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+export const b64ToBytes = (s) => unb64(s);
+
+/** Add post-quantum keys to a wallet object (mutates and returns it).
+ *  pq* = ML-DSA-65 signing keys; kem* = ML-KEM-768 encryption keys.
+ *  Secret keys are base64 raw bytes — protect them like the ECDSA JWK. */
+export function addPostQuantumKeys(wallet) {
+  const dsa = ml_dsa65.keygen();
+  const kem = ml_kem768.keygen();
+  wallet.pqPublicKey = bytesToB64(dsa.publicKey);
+  wallet.pqSecretKey = bytesToB64(dsa.secretKey);
+  wallet.kemPublicKey = bytesToB64(kem.publicKey);
+  wallet.kemSecretKey = bytesToB64(kem.secretKey);
+  return wallet;
+}
+export const hasPostQuantumKeys = (wallet) =>
+  !!(wallet?.pqPublicKey && wallet?.pqSecretKey && wallet?.kemPublicKey && wallet?.kemSecretKey);
+
+/** Hybrid-sign a payload string with a wallet that has PQ keys.
+ *  Returns { signature (ECDSA b64), pqSignature (ML-DSA b64) }. */
+export async function hybridSign(wallet, data) {
+  if (!hasPostQuantumKeys(wallet)) throw new Error('Wallet has no post-quantum keys');
+  const signature = await sign(await importPrivateKey(wallet.privateKeyJwk), data);
+  const pqSignature = bytesToB64(
+    ml_dsa65.sign(new TextEncoder().encode(data), b64ToBytes(wallet.pqSecretKey)));
+  return { signature, pqSignature };
+}
+
+/** Verify BOTH halves of a hybrid signature. Never throws; tampering with
+ *  either signature, either key, or the payload fails. */
+export async function hybridVerify({ publicKey, pqPublicKey, signature, pqSignature }, data) {
+  try {
+    if (!publicKey || !pqPublicKey || !signature || !pqSignature) return false;
+    if (!(await verify(publicKey, signature, data))) return false;
+    return ml_dsa65.verify(
+      b64ToBytes(pqSignature), new TextEncoder().encode(data), b64ToBytes(pqPublicKey));
+  } catch { return false; }
+}
+
+async function aesKeyFromSecret(secretBytes, info) {
+  const material = new Uint8Array(secretBytes.length + info.length);
+  material.set(secretBytes); material.set(new TextEncoder().encode(info), secretBytes.length);
+  const digest = await subtle().digest('SHA-256', material);
+  return subtle().importKey('raw', digest, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+/** Encrypt a UTF-8 payload to a recipient's ML-KEM public key.
+ *  Returns JSON-safe { alg, cipherText (KEM), iv, data } (all base64).
+ *  Only the holder of the ML-KEM secret key can decapsulate the secret. */
+export async function encryptForRecipient(kemPublicKeyB64, plaintext) {
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(b64ToBytes(kemPublicKeyB64));
+  const key = await aesKeyFromSecret(sharedSecret, 'connection-coin-mlkem-aesgcm-v1');
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const data = await subtle().encrypt(
+    { name: 'AES-GCM', iv }, key, new TextEncoder().encode(String(plaintext)));
+  return { alg: `${PQ_KEM_ALG}+AES-256-GCM`, cipherText: bytesToB64(cipherText),
+           iv: bytesToB64(iv), data: bytesToB64(new Uint8Array(data)) };
+}
+
+/** Decrypt an encryptForRecipient payload with the ML-KEM secret key.
+ *  Throws on wrong key / tampered ciphertext (AES-GCM authentication). */
+export async function decryptWithKem(kemSecretKeyB64, payload) {
+  const sharedSecret = ml_kem768.decapsulate(
+    b64ToBytes(payload.cipherText), b64ToBytes(kemSecretKeyB64));
+  const key = await aesKeyFromSecret(sharedSecret, 'connection-coin-mlkem-aesgcm-v1');
+  const plain = await subtle().decrypt(
+    { name: 'AES-GCM', iv: b64ToBytes(payload.iv) }, key, b64ToBytes(payload.data));
+  return new TextDecoder().decode(plain);
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted keystore: AES-256-GCM, key derived with PBKDF2-HMAC-SHA256
+// (600,000 iterations, OWASP-recommended order of magnitude; Argon2id would
+// be preferable but needs a heavy pure-JS implementation — documented in
+// WHITEPAPER.md). Wrong password fails GCM authentication — no oracle.
+// ---------------------------------------------------------------------------
+export const KEYSTORE_PBKDF2_ITERATIONS = 600_000;
+
+async function keystoreKey(password, salt, iterations) {
+  const base = await subtle().importKey(
+    'raw', new TextEncoder().encode(String(password)), 'PBKDF2', false, ['deriveKey']);
+  return subtle().deriveKey(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+/** Encrypt a wallet object under a password. Returns JSON-safe keystore. */
+export async function encryptWallet(wallet, password, { iterations = KEYSTORE_PBKDF2_ITERATIONS } = {}) {
+  if (!password || String(password).length < 8)
+    throw new Error('Keystore password must be at least 8 characters');
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const key = await keystoreKey(password, salt, iterations);
+  const data = await subtle().encrypt(
+    { name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(wallet)));
+  return {
+    format: 'connection-coin-keystore-v1', address: wallet.address,
+    kdf: 'PBKDF2-HMAC-SHA256', iterations, cipher: 'AES-256-GCM',
+    salt: bytesToB64(salt), iv: bytesToB64(iv), data: bytesToB64(new Uint8Array(data)),
+  };
+}
+
+/** Decrypt a keystore. Throws 'Wrong password…' on authentication failure. */
+export async function decryptWallet(keystore, password) {
+  if (keystore?.format !== 'connection-coin-keystore-v1')
+    throw new Error('Not a Connection Coin keystore file');
+  try {
+    const key = await keystoreKey(password, b64ToBytes(keystore.salt), keystore.iterations);
+    const plain = await subtle().decrypt(
+      { name: 'AES-GCM', iv: b64ToBytes(keystore.iv) }, key, b64ToBytes(keystore.data));
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    throw new Error('Wrong password or corrupted keystore');
+  }
 }

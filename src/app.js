@@ -1,10 +1,14 @@
 // Connection Coin v3 UI — Proof-of-Connection. All state in localStorage.
 import {
   Blockchain, Transaction, ConnectionEvent,
-  createSignedConnection, createSignedAttestation, signConnection,
+  createSignedConnection, createSignedAttestation, createSignedTransaction,
+  createSignedReferral, signConnection,
   FOUNDER_ADDRESS,
 } from './blockchain.js';
-import { createWallet, importPrivateKey, sign } from './crypto.js';
+import {
+  createWallet, addPostQuantumKeys, hasPostQuantumKeys,
+  encryptForRecipient, decryptWithKem, encryptWallet, decryptWallet,
+} from './crypto.js';
 
 const $ = (id) => document.getElementById(id);
 const short = (a) => (a ? `${a.slice(0, 8)}…${a.slice(-4)}` : '—');
@@ -18,6 +22,11 @@ let demoAttestor = load('connection-coin-demo-attestor-v3');
 let chain = loadChain();
 let wallet = load('connection-coin-wallet-v3');
 let demoPeople = load('connection-coin-demo-people-v3') ?? []; // [{name, wallet}]
+// Invite link: ?ref=CC… — remembered until the visitor declares it on-chain.
+const refParam = new URLSearchParams(location.search).get('ref');
+if (refParam && /^CC[0-9a-f]{40}$/.test(refParam))
+  localStorage.setItem('connection-coin-pending-referrer', refParam);
+const pendingReferrer = () => localStorage.getItem('connection-coin-pending-referrer');
 
 function load(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
@@ -56,6 +65,16 @@ function render() {
   $('stat-supply').textContent = chain.totalSupply.toLocaleString();
   $('stat-minted').textContent = chain.connectionMintedSupply.toLocaleString();
   $('stat-height').textContent = chain.height;
+  $('founding-spots').textContent = chain.foundingSpotsRemaining();
+  const myBadge = wallet ? chain.foundingBadgeOf(wallet.address) : null;
+  $('founding-note').textContent = myBadge
+    ? `🏅 You are Founding Connector #${myBadge.number} (tier ${myBadge.tier}) — permanent, on-chain.`
+    : `${chain.foundingCount} founding connection(s) claimed. Connect directly to the founder ` +
+      `(${short(FOUNDER_ADDRESS)}) to claim yours — bonus is paid from the founder allocation, never minted.`;
+  $('copy-invite').disabled = !wallet;
+  const ref = pendingReferrer();
+  $('declare-referral').hidden = !(wallet && ref && ref !== wallet.address &&
+    !chain.state.referrals.has(wallet.address));
 
   $('no-wallet').hidden = !!wallet;
   $('has-wallet').hidden = !wallet;
@@ -65,8 +84,12 @@ function render() {
   $('tier2').disabled = !wallet || chain.tierOf(wallet.address) >= 2;
   if (wallet) {
     const balance = chain.balanceOf(wallet.address);
+    if (!hasPostQuantumKeys(wallet)) { // v3 wallet: upgrade in place
+      addPostQuantumKeys(wallet); save('connection-coin-wallet-v3', wallet);
+    }
     $('wallet-address').textContent = wallet.address;
     $('my-pubkey').textContent = wallet.publicKey;
+    $('my-kem-pubkey').textContent = wallet.kemPublicKey;
     $('user-balance').textContent = fmt(balance, 6);
     const avail = chain.availableBalance(wallet.address);
     $('available-note').textContent = avail !== balance ? `(${fmt(avail, 6)} CC available, rest pending)` : '';
@@ -125,19 +148,24 @@ function renderChain() {
     ? `🏦 Founder allocation → <code>${esc(short(tx.to))}</code>`
     : tx.type === 'connection-mint'
       ? `🪙 Connection mint → ${esc(nameOf(tx.to))}`
-      : `<code>${esc(short(tx.from))}</code> → <code>${esc(short(tx.to))}</code>`}
+      : tx.type === 'founding-bonus'
+        ? `🏅 Founding bonus → ${esc(nameOf(tx.to))}`
+        : `<code>${esc(short(tx.from))}</code> → <code>${esc(short(tx.to))}</code>`}
     <strong>${fmt(tx.amount, 6)} CC</strong>${tx.memo ? ` · ${esc(tx.memo)}` : ''}</div>`;
   const connHtml = (c) =>
     `<div class="tx">🤝 ${esc(nameOf(c.a))} ⇄ ${esc(nameOf(c.b))} <span class="meta">mutually signed ✓</span></div>`;
   const attHtml = (a) =>
     `<div class="tx">🪪 ${esc(nameOf(a.address))} → ${tierBadge(a.tier)} <span class="meta">attested ✓</span></div>`;
 
+  const refHtml = (r) =>
+    `<div class="tx">🔗 ${esc(nameOf(r.invitee))} was invited by ${esc(nameOf(r.referrer))}</div>`;
   const pending = chain.pendingTransactions.length + chain.pendingConnections.length +
-    chain.pendingAttestations.length;
+    chain.pendingAttestations.length + chain.pendingReferrals.length;
   $('pending-list').innerHTML = pending
     ? `<div class="block pending"><h3>⏳ Pending (${pending}) — seal a block to confirm</h3>` +
       chain.pendingConnections.map(connHtml).join('') +
       chain.pendingAttestations.map(attHtml).join('') +
+      chain.pendingReferrals.map(refHtml).join('') +
       chain.pendingTransactions.map(txHtml).join('') + '</div>'
     : '';
 
@@ -147,6 +175,7 @@ function renderChain() {
       <div class="meta">hash <code>${b.hash}</code><br>
       prev <code>${b.previousHash}</code> · nonce ${b.nonce} · ${new Date(b.timestamp).toLocaleString()}</div>
       ${b.attestations.map(attHtml).join('')}
+      ${(b.referrals ?? []).map(refHtml).join('')}
       ${b.connections.map(connHtml).join('')}
       ${b.transactions.map(txHtml).join('') || '<div class="tx">Empty block.</div>'}
     </div>`).join('');
@@ -235,7 +264,59 @@ async function seedDemo() {
   for (const f of fans) await link(celeb, f);
   for (const p of community) await link(celeb, p);
   chain.sealBlock();
-  saveChain(); render();
+  saveChain(); $('copy-invite').onclick = async () => {
+  const link = `${location.origin}${location.pathname}?ref=${wallet.address}`;
+  await navigator.clipboard?.writeText(link).catch(() => {});
+  $('invite-status').textContent = `Invite link copied: ${link}`;
+};
+$('declare-referral').onclick = async () => {
+  const status = $('invite-status');
+  try {
+    await chain.addReferral(await createSignedReferral(wallet, pendingReferrer()));
+    chain.sealBlock(); saveChain();
+    localStorage.removeItem('connection-coin-pending-referrer');
+    render();
+    status.textContent = 'Referrer declared on-chain ✓ They earn 0.5 credit when you become established.';
+  } catch (err) { status.textContent = err.message; }
+};
+$('export-keystore').onclick = async () => {
+  const password = prompt('Keystore password (min 8 characters) — you will need it to import:');
+  if (!password) return;
+  try {
+    download('connection-coin-keystore.json', await encryptWallet(wallet, password));
+    $('invite-status').textContent = 'Encrypted keystore downloaded ✓ (AES-256-GCM + PBKDF2)';
+  } catch (err) { alert(err.message); }
+};
+$('import-keystore').onchange = async (e) => {
+  try {
+    const password = prompt('Keystore password:');
+    if (!password) return;
+    wallet = await decryptWallet(JSON.parse(await e.target.files[0].text()), password);
+    save('connection-coin-wallet-v3', wallet); render();
+  } catch (err) { alert(err.message); }
+};
+$('encrypt-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const status = $('crypto-status');
+  try {
+    const payload = await encryptForRecipient(
+      $('peer-kem-pubkey').value.trim(), $('encrypt-msg').value.trim());
+    download('encrypted-request.json', payload);
+    status.className = 'ok';
+    status.textContent = 'Encrypted with ML-KEM-768 ✓ Only their secret key can open it.';
+  } catch (err) { status.className = 'err'; status.textContent = err.message; }
+};
+$('decrypt-request').onchange = async (e) => {
+  const status = $('crypto-status');
+  try {
+    if (!wallet?.kemSecretKey) throw new Error('Create a wallet first');
+    const plain = await decryptWithKem(
+      wallet.kemSecretKey, JSON.parse(await e.target.files[0].text()));
+    status.className = 'ok'; status.textContent = `🔓 Decrypted: ${plain}`;
+  } catch (err) { status.className = 'err'; status.textContent = 'Decryption failed — wrong key or tampered file.'; }
+};
+
+render();
   status.textContent = 'Demo community seeded ✓ Now connect to people below to mint.';
 }
 
@@ -287,7 +368,7 @@ $('request-form').onsubmit = async (e) => {
     await signConnection(event, wallet);
     download('connection-request.json', event.toJSON());
     status.className = 'ok';
-    status.textContent = 'Request signed ✓ Send the JSON to them; they import & countersign to complete the connection.';
+    status.textContent = 'Request signed ✓ Send the JSON to them; they import & countersign to complete the connection. (Demo-community connections are hybrid ECDSA+ML-DSA; manual requests stay ECDSA-only until both sides exchange ML-DSA keys.)';
   } catch (err) { status.className = 'err'; status.textContent = err.message; }
 };
 $('import-request').onchange = async (e) => {
@@ -332,12 +413,9 @@ $('send-form').onsubmit = async (e) => {
   e.preventDefault();
   const status = $('send-status');
   try {
-    const tx = new Transaction({
-      from: wallet.address, to: $('recipient').value.trim(),
-      amount: Number($('amount').value), memo: $('memo').value.trim(),
-      publicKey: wallet.publicKey,
-    });
-    tx.signature = await sign(await importPrivateKey(wallet.privateKeyJwk), tx.hash());
+    const tx = await createSignedTransaction(
+      wallet, $('recipient').value.trim(), Number($('amount').value),
+      { memo: $('memo').value.trim() });
     await chain.addTransaction(tx);
     saveChain(); render();
     status.className = 'ok';
