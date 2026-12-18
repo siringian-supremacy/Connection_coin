@@ -3,194 +3,361 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0a0c10" />
-  <meta name="description" content="Connection Coin — Proof-of-Connection. Mining is forming proven human connections: 4 established connections mint 1 coin, difficulty adjusts with demand. Educational; not real money." />
+  <meta name="theme-color" content="#0b3d2e" />
+  <meta name="description" content="Connection Coin — earn coins by connecting with real people. Connect with 4 people, earn 1 coin. A learning project; not real money." />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Connection Coin — Proof-of-Connection</title>
+  <title>Connection Coin — Earn coins by connecting with people</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <header>
-    <img src="./icons/icon-192.png" alt="" width="44" height="44" />
+  <header class="topbar">
+    <img src="./icons/icon-192.png" alt="" width="48" height="48" />
     <div>
       <h1>Connection Coin</h1>
-      <p><strong>Proof-of-Connection:</strong> mining is forming proven human connections.
-         Connect to 4 established people, mint 1 coin. As demand rises, so does the price in connections.</p>
+      <p>Earn coins by connecting with real people.</p>
     </div>
   </header>
 
   <main>
-    <section class="card founding" id="founding-card">
-      <h2>🏅 Founding Programme — difficulty is lowest now, it only rises</h2>
-      <p>The first <strong>100 people</strong> to connect directly to the founder earn a permanent
-         numbered <strong>Founding Connector badge</strong> + <strong>5 CC bonus</strong> paid from the
-         founder allocation (not minted). The next 900 earn a tier-2 badge + 1 CC.
-         The founder is the network root hub — <strong>no rigged weight</strong>: their strength is
-         natural graph position + the transparent 1,000,000 CC genesis allocation.</p>
-      <p class="balance"><span id="founding-spots">100</span><small> / 100 tier-1 founding spots remaining</small></p>
-      <p id="founding-note" class="hint"></p>
-      <div class="row">
-        <button id="copy-invite" class="ghost" disabled>Copy my invite link</button>
-        <button id="declare-referral" class="ghost" hidden>Declare my referrer</button>
-        <span id="invite-status" role="status"></span>
+    <!-- Shown when someone opens a connect / invite link -->
+    <section class="card invite-banner" id="invite-banner" hidden>
+      <div class="avatar big" id="invite-avatar" aria-hidden="true">?</div>
+      <h2 id="invite-title">Someone wants to connect with you</h2>
+      <p id="invite-text"></p>
+      <button id="invite-accept" class="primary huge">✅ Yes, connect</button>
+      <button id="invite-dismiss" class="ghost">Not now</button>
+      <p id="invite-status" role="status"></p>
+      <div id="invite-reply" hidden>
+        <p><strong>One last step:</strong> send this reply back so they can finish connecting you.</p>
+        <button id="invite-reply-share" class="primary huge">📤 Send my reply</button>
+        <button id="invite-reply-copy" class="ghost">Copy reply link</button>
       </div>
-      <p class="hint">Invite link: when someone you invited becomes <em>established</em> (not just
-         signs up), you earn <strong>0.5 minting credit</strong>. Inviting bots pays nothing.</p>
     </section>
 
-    <section class="stats" aria-label="Network statistics">
-      <div><span id="stat-difficulty">–</span><label>Connections per coin (difficulty)</label></div>
-      <div><span id="stat-supply">–</span><label>Total supply (CC)</label></div>
-      <div><span id="stat-minted">–</span><label>Minted by connections</label></div>
-      <div><span id="stat-height">–</span><label>Block height</label></div>
+    <!-- Shown when someone opens an acceptance reply link -->
+    <section class="card invite-banner" id="accept-banner" hidden>
+      <div class="avatar big" id="accept-avatar" aria-hidden="true">?</div>
+      <h2 id="accept-title">Someone accepted your invitation</h2>
+      <p>Tap the button to finish connecting. That's it — nothing else to do.</p>
+      <button id="accept-finish" class="primary huge">🤝 Finish connecting</button>
+      <button id="accept-dismiss" class="ghost">Not now</button>
+      <p id="accept-status" role="status"></p>
     </section>
 
-    <section class="card" id="wallet-card">
-      <h2>👛 Your wallet</h2>
-      <div id="no-wallet">
-        <p>No wallet yet. Create one — a real ECDSA keypair generated in your browser. Nothing leaves your device.</p>
-        <button id="create-wallet">Create wallet</button>
-        <label class="file-btn">Import wallet JSON <input type="file" id="import-wallet" accept="application/json" hidden /></label>
+    <!-- Unlock (only if the user set a password) -->
+    <section class="card" id="unlock-card" hidden>
+      <h2>👋 Welcome back<span id="unlock-name"></span></h2>
+      <p>Type your password to open your account on this phone.</p>
+      <label class="field">Your password
+        <input type="password" id="unlock-password" autocomplete="current-password" />
+      </label>
+      <button id="unlock-btn" class="primary huge">Open my account</button>
+      <p id="unlock-status" class="err" role="alert"></p>
+    </section>
+
+    <!-- First run: 3 simple steps -->
+    <section class="card" id="welcome-card" hidden>
+      <h2>Start in under a minute</h2>
+      <ol class="steps">
+        <li><span class="step-num">1</span><div><strong>Create your account</strong><br />One tap. No forms, no email.</div></li>
+        <li><span class="step-num">2</span><div><strong>Connect with people</strong><br />Share your link with friends, or practise first.</div></li>
+        <li><span class="step-num">3</span><div><strong>Earn coins</strong><br />Connect with <span class="need-num">4</span> people, earn 1 coin.</div></li>
+      </ol>
+      <label class="field">Your first name <span class="optional">(so friends recognise you)</span>
+        <input type="text" id="signup-name" placeholder="e.g. Mary" maxlength="30" autocomplete="given-name" />
+      </label>
+      <label class="field">Password <span class="optional">(optional — at least 8 characters)</span>
+        <input type="password" id="signup-password" autocomplete="new-password" />
+      </label>
+      <p class="hint">🔒 A password protects your coins if someone takes your phone.
+         If you forget it, nobody can open the account — not even us. You can skip it and add one later.</p>
+      <button id="create-account" class="primary huge">Create my account</button>
+      <p id="signup-status" role="status"></p>
+      <div class="divider"><span>already joined before?</span></div>
+      <label class="file-btn big-btn">📂 Open my saved account file
+        <input type="file" id="restore-file-welcome" accept="application/json" hidden /></label>
+      <div id="restore-password-row" hidden>
+        <label class="field">Password for that file
+          <input type="password" id="restore-password" autocomplete="current-password" /></label>
+        <button id="restore-confirm" class="primary">Open it</button>
       </div>
-      <div id="has-wallet" hidden>
-        <p class="addr">Address<br /><code id="wallet-address"></code>
-          <button id="copy-address" class="ghost">Copy</button></p>
-        <p class="balance"><span id="user-balance">0</span> CC
-          <small id="available-note"></small></p>
-        <p id="wallet-meta" class="hint"></p>
-        <div class="progress" aria-label="Minting credit progress">
+      <p class="hint">This is a learning project. Coins here are <strong>not real money</strong> and
+         your account lives on this phone — save a backup file below once you're in.</p>
+    </section>
+
+    <!-- Home: balance + progress -->
+    <section class="card home" id="home-card" hidden>
+      <div class="me-row">
+        <div class="avatar big" id="my-avatar" aria-hidden="true">?</div>
+        <div>
+          <p class="hello" id="my-hello">Hello!</p>
+          <p class="badge-line" id="my-badge" hidden></p>
+          <p class="hint" id="my-connections-line"></p>
+        </div>
+      </div>
+      <p class="big-balance"><span id="user-balance">0</span> <small>coins</small></p>
+      <p id="available-note" class="hint"></p>
+      <div class="progress-wrap">
+        <p class="progress-title" id="progress-title">You need 4 connections to earn 1 coin</p>
+        <div class="dots" id="progress-dots" aria-hidden="true"></div>
+        <div class="progress" role="progressbar" aria-label="Progress to your next coin"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar-wrap">
           <div id="credit-bar"></div>
         </div>
-        <p id="credit-note" class="hint"></p>
-        <div class="row">
-          <button id="export-wallet" class="ghost">Export wallet JSON</button>
-          <button id="forget-wallet" class="ghost danger">Forget wallet</button>
-        </div>
-        <div class="row">
-          <button id="export-keystore" class="ghost">Export encrypted keystore</button>
-          <label class="file-btn">Import keystore <input type="file" id="import-keystore" accept="application/json" hidden /></label>
-        </div>
-        <p class="hint">Hybrid wallet: ECDSA + ML-DSA-65 (post-quantum) signing keys, ML-KEM-768
-           encryption keys. Keystore = AES-256-GCM + PBKDF2 (600k iterations).</p>
-        <p class="warn">⚠️ Educational only: your private key is stored in this browser's localStorage. Never use it for real money.</p>
+        <p class="hint" id="progress-note"></p>
+      </div>
+      <p id="home-status" role="status"></p>
+    </section>
+
+    <!-- Connect with real people -->
+    <section class="card" id="connect-card" hidden>
+      <h2>🤝 Connect with people</h2>
+      <p>Send your link to a friend. When they tap <strong>Yes, connect</strong> and send their
+         reply back, you both move closer to earning a coin.</p>
+      <button id="share-link" class="primary huge">📤 Share my connect link</button>
+      <button id="copy-link" class="ghost big-btn">Copy my link</button>
+      <p id="share-status" role="status"></p>
+      <h3>Your connections</h3>
+      <div id="my-people">
+        <p class="empty">No connections yet. Share your link above, or practise with the
+           practice people below — that's the fastest way to see how it works. 👇</p>
       </div>
     </section>
 
-    <section class="card">
-      <h2>🕸️ Your connection network</h2>
-      <p>Every node is a person; node size = network weight. Coins are minted by
-         <strong>mutually-signed connections</strong> to established people — fresh alt accounts
-         and bot clusters weigh ~0 and mint nothing.</p>
-      <canvas id="network" width="760" height="420" aria-label="Connection graph visualisation"></canvas>
-      <p id="graph-note" class="hint"></p>
-    </section>
-
-    <section class="card">
-      <h2>🤝 Connect &amp; mint</h2>
-      <p>Try it with the <strong>demo community</strong> (simulated people, clearly labelled — they
-         countersign instantly so you can see minting work), including a high-weight
-         <strong>⭐ demo celebrity</strong>: connecting to them is worth more.</p>
-      <div class="row">
-        <button id="seed-demo">Seed demo community</button>
-        <span id="demo-status" role="status"></span>
-      </div>
+    <!-- Practice people -->
+    <section class="card" id="practice-card" hidden>
+      <h2>🎮 Practice people <span class="badge">not real</span></h2>
+      <p>These people are made up, so you can try everything safely. Connecting with them
+         shows you exactly how earning coins works. Well-connected people count more —
+         look at the stars. ⭐</p>
+      <button id="seed-demo" class="primary huge">Add practice people</button>
+      <p id="demo-status" role="status"></p>
       <div id="demo-people"></div>
-      <hr />
-      <h3>Connect with a real person</h3>
-      <p class="hint">A connection needs <strong>both signatures</strong>. Create a request, send the
-         JSON to the other person, they import &amp; countersign it, then either of you submits it.</p>
-      <form id="request-form">
-        <label>Their address <input type="text" id="peer-address" placeholder="CC…" required autocomplete="off" /></label>
-        <label>Their public key (base64) <input type="text" id="peer-pubkey" placeholder="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…" required autocomplete="off" /></label>
-        <button type="submit" id="request-btn" disabled>Sign connection request (download JSON)</button>
-      </form>
-      <div class="row">
-        <label class="file-btn">Import &amp; countersign request <input type="file" id="import-request" accept="application/json" hidden /></label>
-        <span id="connect-status" role="status"></span>
-      </div>
-      <p class="hint">Your public key (share it so people can request you):<br /><code id="my-pubkey">—</code></p>
-      <p class="hint">Your ML-KEM public key (share it so people can send you
-         <strong>post-quantum encrypted</strong> requests):<br /><code id="my-kem-pubkey">—</code></p>
-      <h3>🔐 Encrypted request (ML-KEM-768)</h3>
-      <form id="encrypt-form">
-        <label>Their ML-KEM public key (base64) <input type="text" id="peer-kem-pubkey" placeholder="MIIB…" autocomplete="off" /></label>
-        <label>Message <input type="text" id="encrypt-msg" placeholder="Hi, let's connect…" maxlength="500" /></label>
-        <button type="submit" class="ghost">Encrypt &amp; download</button>
-      </form>
-      <div class="row">
-        <label class="file-btn">Decrypt encrypted request <input type="file" id="decrypt-request" accept="application/json" hidden /></label>
-        <span id="crypto-status" role="status"></span>
-      </div>
     </section>
 
-    <section class="card">
-      <h2>🪪 Verification tiers (optional KYC)</h2>
-      <p>Proven humans weigh more: <strong>Tier 0</strong> open ×1 · <strong>Tier 1</strong> phone-verified ×1.5 ·
-         <strong>Tier 2</strong> ID-verified ×2.5. Only a signed flag is recorded — never documents.
-         In production a KYC provider signs the attestation; here a local <em>demo attestor</em> does, labelled as such.</p>
-      <p id="tier-note" class="hint"></p>
-      <div class="row">
-        <button id="tier1" class="ghost" disabled>Demo-verify Tier 1 (phone)</button>
-        <button id="tier2" class="ghost" disabled>Demo-verify Tier 2 (ID)</button>
-      </div>
+    <!-- Founding programme, plain words -->
+    <section class="card founding" id="founding-card" hidden>
+      <h2>🏅 Founding spots</h2>
+      <p>The first <strong>100 people</strong> to connect directly with <strong>Edward</strong>,
+         who started Connection Coin, get a special numbered badge that stays theirs forever,
+         plus <strong>5 bonus coins</strong>. The next 900 people get a badge and 1 bonus coin.</p>
+      <p class="big-balance small"><span id="founding-spots">100</span> <small>of 100 top spots left</small></p>
+      <p class="hint">Right now is the easiest time to earn: you need only
+         <span class="need-num">4</span> connections per coin. As more people join, that number
+         slowly goes up — early people keep their head start.</p>
+      <p id="founding-note" class="hint"></p>
     </section>
 
-    <section class="card">
-      <h2>⛓️ Seal block &amp; send</h2>
-      <p>Sealing confirms pending connections/transfers (light proof-of-work seal for tamper-evidence).
-         <strong>Sealing pays nothing</strong> — only connections mint.</p>
-      <div class="row">
-        <button id="seal">Seal block</button>
-        <span id="seal-status" role="status"></span>
+    <!-- Send coins -->
+    <section class="card" id="send-card" hidden>
+      <h2>🪙 Send coins</h2>
+      <div id="send-empty">
+        <p class="empty">Connect with someone first — then you can send them coins here.</p>
       </div>
-      <form id="send-form">
-        <label>Recipient address <input type="text" id="recipient" placeholder="CC…" required autocomplete="off" /></label>
-        <label>Amount (CC) <input type="number" id="amount" placeholder="1" min="0.000001" step="any" required /></label>
-        <label>Memo (optional) <input type="text" id="memo" placeholder="For lunch" maxlength="80" /></label>
-        <button type="submit" id="send-btn" disabled>Sign &amp; send</button>
+      <form id="send-form" hidden>
+        <label class="field">Send to
+          <select id="send-to"></select>
+        </label>
+        <label class="field">How many coins?
+          <input type="number" id="send-amount" inputmode="decimal" min="0.000001" step="any" placeholder="1" required />
+        </label>
+        <label class="field">Message <span class="optional">(optional)</span>
+          <input type="text" id="send-memo" placeholder="e.g. For lunch" maxlength="80" />
+        </label>
+        <button type="submit" class="primary huge" id="send-review">Check and send</button>
       </form>
+      <div id="send-confirm" hidden>
+        <p class="confirm-text" id="send-confirm-text"></p>
+        <button id="send-yes" class="primary huge">✅ Yes, send it</button>
+        <button id="send-no" class="ghost big-btn">Go back</button>
+      </div>
       <p id="send-status" role="status"></p>
     </section>
 
-    <section class="card">
-      <h2>🪙 Mint history</h2>
-      <div id="mint-history"><p class="hint">No coins minted by connections yet. Seed the demo community and connect.</p></div>
-    </section>
-
-    <section class="card">
-      <h2>🔗 Chain explorer</h2>
-      <div class="row">
-        <button id="validate" class="ghost">Validate chain</button>
-        <button id="tamper" class="ghost danger">😈 Tamper demo</button>
-        <button id="export-chain" class="ghost">Export chain JSON</button>
-        <label class="file-btn">Import chain <input type="file" id="import-chain" accept="application/json" hidden /></label>
-        <button id="reset-chain" class="ghost danger">Reset</button>
+    <!-- Save / restore account -->
+    <section class="card" id="backup-card" hidden>
+      <h2>💾 Keep your account safe</h2>
+      <p>Your account lives on this phone. If the phone is lost or broken, a saved
+         account file is the only way back in.</p>
+      <button id="save-account" class="primary huge">Save my account file</button>
+      <p class="hint">⚠️ Anyone who has this file <em>and</em> its password can use your coins.
+         Keep it somewhere private, like you would keep cash.</p>
+      <div id="backup-password-row" hidden>
+        <label class="field">Choose a password for the file <span class="optional">(at least 8 characters)</span>
+          <input type="password" id="backup-password" autocomplete="new-password" /></label>
+        <button id="backup-confirm" class="primary">Save the file</button>
       </div>
-      <p id="chain-status" role="status"></p>
-      <div id="pending-list"></div>
-      <div id="chain"></div>
+      <p id="backup-status" role="status"></p>
+      <div class="divider"><span>moving to a new phone?</span></div>
+      <label class="file-btn big-btn">📂 Open a saved account file
+        <input type="file" id="restore-file" accept="application/json" hidden /></label>
+      <div id="restore-password-row-2" hidden>
+        <label class="field">Password for that file
+          <input type="password" id="restore-password-2" autocomplete="current-password" /></label>
+        <button id="restore-confirm-2" class="primary">Open it</button>
+      </div>
+      <div id="set-password-row">
+        <div class="divider"><span>phone password</span></div>
+        <p class="hint" id="password-state"></p>
+        <label class="field">New password <span class="optional">(at least 8 characters)</span>
+          <input type="password" id="set-password" autocomplete="new-password" /></label>
+        <button id="set-password-btn" class="ghost big-btn">Protect my account with this password</button>
+        <p id="set-password-status" role="status"></p>
+      </div>
     </section>
 
-    <section class="card learn">
-      <h2>🎓 How Proof-of-Connection works</h2>
-      <ol>
-        <li><strong>Connection = mining.</strong> Two people mutually sign a connection event. Each pair can only ever connect once.</li>
-        <li><strong>Established people only.</strong> Credit is earned only when the other person is embedded in the network (diverse connections + weight). Fresh alts and bot clusters weigh ~0.</li>
-        <li><strong>Weight = social capital.</strong> PageRank-style weight, discounted for clique-like neighbourhoods, multiplied by verification tier. Connecting to a celebrity is worth more (capped at 4 credit).</li>
-        <li><strong>Baseline 4 → 1 coin.</strong> Four average established connections mint 1 CC. Mint too fast and difficulty rises (4 → 6 → 10…); too slow and it eases. Bounded between 2 and 50.</li>
-        <li><strong>Founder allocation.</strong> Genesis transparently seeds 1,000,000 CC to the founder wallet. Every coin after that is minted by connections — see <a href="https://github.com/siringian-supremacy/Connection_coin/blob/main/WHITEPAPER.md">WHITEPAPER.md</a>.</li>
-      </ol>
+    <!-- How it works, plain first, technical words inside -->
+    <section class="card">
+      <details id="how-it-works">
+        <summary><h2>❓ How it works</h2></summary>
+        <ol class="plain-list">
+          <li><strong>Connecting earns coins.</strong> When two real people agree to connect,
+              both move closer to a coin. You can only connect with the same person once.</li>
+          <li><strong>Real people count; fake accounts don't.</strong> Brand-new accounts and
+              groups of fake accounts created by one person count for almost nothing, so
+              nobody can cheat by making hundreds of accounts.</li>
+          <li><strong>Well-connected people count more.</strong> Connecting with someone many
+              people know (more stars ⭐) moves you further than connecting with a stranger
+              nobody knows yet. One very well-connected person can earn you a whole coin.</li>
+          <li><strong>It gets harder as it grows.</strong> Today you need about
+              <span class="need-num">4</span> connections per coin. If coins are earned too
+              fast, that number rises; too slow, and it eases back.</li>
+          <li><strong>Edward's starting coins are open for everyone to see.</strong> Edward,
+              who started this in April 2025, began with 1,000,000 coins, written down
+              publicly from day one. Every coin after that is earned by connecting.
+              He gets no hidden advantage — the same rules apply to him.</li>
+          <li><strong>This version lives on your phone.</strong> It is a learning project,
+              not real money. Records are kept on this device, which is why saving your
+              account file matters.</li>
+        </ol>
+        <details class="tech">
+          <summary>For the curious: the technical words</summary>
+          <p>Connections are mutually signed events (ECDSA P-256, plus ML-DSA-65
+             post-quantum signatures in hybrid v2 events; both must verify). Person
+             weight is PageRank-style, discounted for clique-like neighbourhoods and
+             multiplied by an optional verification tier (phone ×1.5, ID ×2.5 — only a
+             signed flag is stored, never documents). Credit per connection is capped
+             at 4; difficulty adjusts every 20 minted coins, bounded 2–50. Invite
+             replies use ML-KEM-768-encrypted payloads in the advanced tools, and the
+             account file is AES-256-GCM encrypted with a PBKDF2-derived key
+             (600,000 iterations). Full detail:
+             <a href="https://github.com/siringian-supremacy/Connection_coin/blob/main/WHITEPAPER.md">read the whitepaper</a>.</p>
+        </details>
+      </details>
+    </section>
+
+    <!-- Advanced: everything technical lives here -->
+    <section class="card">
+      <details id="advanced">
+        <summary><h2>🛠️ Advanced</h2></summary>
+        <p class="hint">You never need anything in here to use Connection Coin.
+           It's for technical users who want the raw details.</p>
+
+        <h3>Your account details</h3>
+        <p class="addr">Address<br /><code id="wallet-address">—</code>
+          <button id="copy-address" class="ghost">Copy</button></p>
+        <p class="hint">Public key:<br /><code id="my-pubkey">—</code></p>
+        <p class="hint">ML-KEM public key (post-quantum encryption):<br /><code id="my-kem-pubkey">—</code></p>
+        <p class="hint" id="wallet-meta"></p>
+        <div class="row">
+          <button id="export-wallet" class="ghost">Export wallet JSON (unencrypted!)</button>
+          <label class="file-btn">Import wallet JSON
+            <input type="file" id="import-wallet" accept="application/json" hidden /></label>
+          <button id="forget-wallet" class="ghost danger">Forget account on this phone</button>
+        </div>
+
+        <h3>Network numbers</h3>
+        <section class="stats" aria-label="Network statistics">
+          <div><span id="stat-difficulty">–</span><label>Connections per coin</label></div>
+          <div><span id="stat-supply">–</span><label>Total supply (CC)</label></div>
+          <div><span id="stat-minted">–</span><label>Minted by connections</label></div>
+          <div><span id="stat-height">–</span><label>Block height</label></div>
+        </section>
+        <canvas id="network" width="760" height="420" aria-label="Connection graph visualisation"></canvas>
+        <p id="graph-note" class="hint"></p>
+
+        <h3>Connect by file (JSON)</h3>
+        <p class="hint">A connection needs both signatures. Create a request file, send it to
+           the other person, they open it here to countersign, then either of you submits it.</p>
+        <form id="request-form">
+          <label class="field">Their address
+            <input type="text" id="peer-address" placeholder="CC…" required autocomplete="off" /></label>
+          <label class="field">Their public key (base64)
+            <input type="text" id="peer-pubkey" placeholder="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…" required autocomplete="off" /></label>
+          <button type="submit" id="request-btn" class="ghost">Sign connection request (download JSON)</button>
+        </form>
+        <div class="row">
+          <label class="file-btn">Import &amp; countersign request
+            <input type="file" id="import-request" accept="application/json" hidden /></label>
+          <span id="connect-status" role="status"></span>
+        </div>
+
+        <h3>Encrypted request (ML-KEM-768)</h3>
+        <form id="encrypt-form">
+          <label class="field">Their ML-KEM public key (base64)
+            <input type="text" id="peer-kem-pubkey" placeholder="MIIB…" autocomplete="off" /></label>
+          <label class="field">Message
+            <input type="text" id="encrypt-msg" placeholder="Hi, let's connect…" maxlength="500" /></label>
+          <button type="submit" class="ghost">Encrypt &amp; download</button>
+        </form>
+        <div class="row">
+          <label class="file-btn">Decrypt encrypted request
+            <input type="file" id="decrypt-request" accept="application/json" hidden /></label>
+          <span id="crypto-status" role="status"></span>
+        </div>
+
+        <h3>Verification tiers (practice)</h3>
+        <p class="hint">Proven humans weigh more: open ×1 · phone-verified ×1.5 · ID-verified ×2.5.
+           Only a signed flag is recorded — never documents. Here a local practice
+           attestor signs, labelled as such.</p>
+        <p id="tier-note" class="hint"></p>
+        <div class="row">
+          <button id="tier1" class="ghost">Practice-verify: phone</button>
+          <button id="tier2" class="ghost">Practice-verify: ID</button>
+        </div>
+
+        <h3>Send to an address</h3>
+        <form id="send-address-form">
+          <label class="field">Recipient address
+            <input type="text" id="recipient" placeholder="CC…" required autocomplete="off" /></label>
+          <label class="field">Amount (CC)
+            <input type="number" id="amount" placeholder="1" min="0.000001" step="any" required /></label>
+          <label class="field">Memo (optional)
+            <input type="text" id="memo" placeholder="For lunch" maxlength="80" /></label>
+          <button type="submit" id="send-btn" class="ghost">Sign &amp; send</button>
+        </form>
+        <p id="send-address-status" role="status"></p>
+
+        <h3>Blocks &amp; history</h3>
+        <div class="row">
+          <button id="seal" class="ghost">Seal block now</button>
+          <span id="seal-status" role="status"></span>
+        </div>
+        <h4>Coins earned by connecting</h4>
+        <div id="mint-history"><p class="hint">No coins earned yet.</p></div>
+        <div class="row">
+          <button id="validate" class="ghost">Validate chain</button>
+          <button id="tamper" class="ghost danger">😈 Tamper demo</button>
+          <button id="export-chain" class="ghost">Export chain JSON</button>
+          <label class="file-btn">Import chain
+            <input type="file" id="import-chain" accept="application/json" hidden /></label>
+          <button id="reset-chain" class="ghost danger">Reset everything</button>
+        </div>
+        <p id="chain-status" role="status"></p>
+        <div id="pending-list"></div>
+        <div id="chain"></div>
+      </details>
     </section>
   </main>
 
   <footer>
-    <p>Connection Coin is an educational project by Edward Siringi (est. April 2025; Proof-of-Connection v3.1, Dec 2026).
-       It is <strong>not</strong> real money and has no monetary value. MIT licensed —
-       <a href="https://github.com/siringian-supremacy/Connection_coin">source on GitHub</a>.</p>
+    <p>Connection Coin is a learning project by Edward Siringi (started April 2025).
+       Coins here are <strong>not real money</strong> and cannot be bought or sold.
+       <a href="https://github.com/siringian-supremacy/Connection_coin">See how it's built</a>.</p>
   </footer>
 
   <script type="module" src="./src/app.js"></script>
