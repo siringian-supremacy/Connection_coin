@@ -1,6 +1,6 @@
 {
   "author": "Edward Siringi",
-  "description": "Learn blockchain by building one in your browser — signed transactions, proof-of-work mining and a peer-connection network. Educational, zero dependencies.",
+  "description": "Learn blockchain by building one in your browser \u2014 signed transactions, proof-of-work mining and a peer-connection network. Educational, zero dependencies.",
   "engines": {
     "node": ">=18"
   },
@@ -17,7 +17,7 @@
   "name": "connection-coin",
   "scripts": {
     "start": "python3 -m http.server 8000",
-    "test": "node --test tests/"
+    "test": "node --test tests/blockchain.test.js"
   },
   "type": "module",
   "version": "2.0.0"
