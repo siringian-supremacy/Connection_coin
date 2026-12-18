@@ -48,6 +48,13 @@
       <p id="accept-status" role="status"></p>
     </section>
 
+    <!-- Incoming connection requests (arrive automatically, no server) -->
+    <section class="card invite-banner" id="requests-card" hidden>
+      <h2>💌 Someone wants to connect</h2>
+      <div id="requests-list"></div>
+      <p id="requests-status" role="status"></p>
+    </section>
+
     <!-- Unlock (only if the user set a password) -->
     <section class="card" id="unlock-card" hidden>
       <h2>👋 Welcome back<span id="unlock-name"></span></h2>
@@ -116,9 +123,21 @@
     <!-- Connect with real people -->
     <section class="card" id="connect-card" hidden>
       <h2>🤝 Connect with people</h2>
-      <p>Send your link to a friend. When they tap <strong>Yes, connect</strong> and send their
-         reply back, you both move closer to earning a coin.</p>
+      <p>Send your link to a friend, or show them your QR code. When they tap
+         <strong>Yes, connect</strong>, you are connected automatically — no reply
+         to send back, and no company server in between.</p>
+      <p class="relay-status" id="relay-status">○ Checking connection…</p>
       <button id="share-link" class="primary huge">📤 Share my connect link</button>
+      <button id="show-qr" class="ghost big-btn">📷 Show my QR code</button>
+      <div id="qr-wrap" hidden>
+        <canvas id="qr-canvas" width="320" height="320" aria-label="Your connect QR code"></canvas>
+        <p class="hint">Your friend points their phone camera at this code.</p>
+      </div>
+      <button id="scan-qr" class="ghost big-btn" hidden>📸 Scan a friend's QR code</button>
+      <div id="scan-wrap" hidden>
+        <video id="scan-video" playsinline muted></video>
+        <button id="scan-stop" class="ghost big-btn">Stop camera</button>
+      </div>
       <button id="copy-link" class="ghost big-btn">Copy my link</button>
       <p id="share-status" role="status"></p>
       <h3>Your connections</h3>
@@ -133,7 +152,8 @@
       <h2>🎮 Practice people <span class="badge">not real</span></h2>
       <p>These people are made up, so you can try everything safely. Connecting with them
          shows you exactly how earning coins works. Well-connected people count more —
-         look at the stars. ⭐</p>
+         look at the stars. ⭐ Practice stays on this phone only and never affects
+         real people.</p>
       <button id="seed-demo" class="primary huge">Add practice people</button>
       <p id="demo-status" role="status"></p>
       <div id="demo-people"></div>
@@ -230,9 +250,13 @@
               who started this in April 2025, began with 1,000,000 coins, written down
               publicly from day one. Every coin after that is earned by connecting.
               He gets no hidden advantage — the same rules apply to him.</li>
-          <li><strong>This version lives on your phone.</strong> It is a learning project,
-              not real money. Records are kept on this device, which is why saving your
-              account file matters.</li>
+          <li><strong>No company server.</strong> When you connect, your phones pass
+              signed messages to each other through free public relay stations
+              (the same kind the Nostr network uses). Relays can delay a message,
+              but they cannot fake one — every agreement is checked on your phone.
+              If you are offline, everything still works and syncs later. Your
+              account itself lives on this phone, which is why saving your
+              account file matters. It is a learning project, not real money.</li>
         </ol>
         <details class="tech">
           <summary>For the curious: the technical words</summary>
@@ -244,7 +268,11 @@
              at 4; difficulty adjusts every 20 minted coins, bounded 2–50. Invite
              replies use ML-KEM-768-encrypted payloads in the advanced tools, and the
              account file is AES-256-GCM encrypted with a PBKDF2-derived key
-             (600,000 iterations). Full detail:
+             (600,000 iterations). Transport (v3.3) is serverless: signed events
+             travel as Nostr kind-30721 events through public relays, Schnorr-signed
+             with a separate transport key (vendored @noble/curves); relays are
+             untrusted couriers and blocks merge only after full replay validation.
+             Full detail:
              <a href="https://github.com/siringian-supremacy/Connection_coin/blob/main/WHITEPAPER.md">read the whitepaper</a>.</p>
         </details>
       </details>
@@ -270,6 +298,23 @@
           <button id="forget-wallet" class="ghost danger">Forget account on this phone</button>
         </div>
 
+        <h3>Relays (serverless transport)</h3>
+        <p class="hint">Connection Coin has no server. Signed connection requests and
+           blocks travel through free public Nostr relays (kind 30721). Relays are
+           untrusted: they can delay or drop, never forge — protocol signatures and
+           replay validation decide truth on this device. Several relays are used
+           at once; links/QR remain as fallback.</p>
+        <p class="hint" id="relay-detail">Relays: not started yet.</p>
+        <p class="hint">Transport public key (reachability only, holds no coins):<br />
+          <code id="my-nostr-pubkey">—</code></p>
+        <label class="field">Relay addresses (one per line, wss://…)
+          <textarea id="relay-list" rows="5" spellcheck="false"></textarea></label>
+        <div class="row">
+          <button id="relay-save" class="ghost">Save relays &amp; reconnect</button>
+          <button id="relay-reset" class="ghost">Restore default relays</button>
+        </div>
+        <p id="relay-save-status" role="status"></p>
+
         <h3>Network numbers</h3>
         <section class="stats" aria-label="Network statistics">
           <div><span id="stat-difficulty">–</span><label>Connections per coin</label></div>
@@ -288,7 +333,10 @@
             <input type="text" id="peer-address" placeholder="CC…" required autocomplete="off" /></label>
           <label class="field">Their public key (base64)
             <input type="text" id="peer-pubkey" placeholder="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…" required autocomplete="off" /></label>
+          <label class="field">Their transport public key (hex, optional — for automatic delivery)
+            <input type="text" id="peer-nostr-pubkey" placeholder="64 hex characters" autocomplete="off" /></label>
           <button type="submit" id="request-btn" class="ghost">Sign connection request (download JSON)</button>
+          <button type="button" id="request-relay-btn" class="ghost">Send request automatically via relays</button>
         </form>
         <div class="row">
           <label class="file-btn">Import &amp; countersign request

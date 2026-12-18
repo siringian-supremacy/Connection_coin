@@ -56,6 +56,17 @@ connecting to a fresh alt account or a bot is worth **nothing**.
    be password-encrypted (AES-256-GCM + PBKDF2 600k). Primitives are vendored
    [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum)
    (MIT, `src/vendor/`) — no home-rolled lattice crypto, no npm dependencies.
+9. **Serverless transport (v3.3).** There is **no Connection Coin server**.
+   Signed connection requests/acceptances and sealed blocks travel through
+   free public [Nostr](https://nostr.com) relays as kind-30721 events
+   (Schnorr-signed transport identity, vendored @noble/curves). Relays are
+   untrusted couriers — they can delay or drop, never forge: protocol
+   signatures are verified and blocks merge only after full replay
+   validation. Share a link or QR code; the other person taps **Yes** once
+   and both phones finish automatically. Offline still works (publishing
+   queues; links/QR are the fallback) and syncs on next open. Consensus is
+   eventual consistency by replay, not global consensus — see
+   [WHITEPAPER.md](./WHITEPAPER.md).
 
 Blocks are sealed with light proof-of-work purely as tamper-evidence.
 **Sealing pays nothing** — there is no mining reward. Validation replays the
@@ -75,7 +86,7 @@ Run locally:
 git clone https://github.com/siringian-supremacy/Connection_coin.git
 cd Connection_coin
 npm start          # http://localhost:8000 (any static server works)
-npm test           # 41 tests, node:test, zero npm dependencies
+npm test           # 53 tests, node:test, zero npm dependencies
 ```
 
 ## Architecture
@@ -96,10 +107,13 @@ flowchart LR
 |---|---|
 | `src/blockchain.js` | Proof-of-Connection core: connection events, graph weight, established rule, difficulty adjustment, tier attestations, mint replay validation |
 | `src/crypto.js` | Pure-JS SHA-256, WebCrypto ECDSA, hybrid ML-DSA signing, ML-KEM encryption, encrypted keystore |
-| `src/vendor/` | Vendored @noble/post-quantum + @noble/hashes (MIT) — see `src/vendor/README.md` |
+| `src/relay.js` | Serverless transport: Nostr relay client, Schnorr-signed envelopes, replay-validated block merge, spam guards |
+| `src/qr.js` | QR codes for connect links (vendored encoder) |
+| `src/vendor/` | Vendored @noble/post-quantum + @noble/hashes + @noble/curves + qrcode-generator (all MIT) — see `src/vendor/README.md` |
 | `src/network.js` | Peer gossip model (each peer connects to ≤4 others) |
-| `src/app.js` | UI: graph centrepiece, connect flow, demo community, mint history |
+| `src/app.js` | Friendly mobile UI: one-tap account, share link/QR to connect, practice people, founding spots |
 | `tests/blockchain.test.js` | 41 tests incl. red-team regression suite |
+| `tests/relay.test.js` | 12 transport tests (mock WebSocket, no live network) |
 | `WHITEPAPER.md` | Concept, formulas, Sybil analysis, attacks & defences, honest limits |
 
 ## Security
@@ -124,10 +138,16 @@ risks are documented honestly in
   founder allocation, referral credit, explicitly no rigged founder weight)
   and **post-quantum hybrid crypto** (ML-DSA-65 + ML-KEM-768, encrypted
   keystore).
+- **Dec 2026** — v3.2: **friendly mobile UI** for non-technical users —
+  one-tap account, share-a-link connecting, plain words, practice people.
+- **Dec 2026** — v3.3: **serverless launch transport** — public Nostr relays
+  carry signed requests/blocks (no Connection Coin server), QR codes,
+  one-tap-each-side connecting, offline queue + sync on open.
 
 ## ⚠️ Disclaimer
 
-Educational project. Connection Coin is **not real money**, has no monetary
-value, and this implementation is a single-device simulation (no live
-peer-to-peer network or consensus yet). Do not use these wallets for anything
-of value. MIT licensed — contributions welcome.
+Educational project. Connection Coin is **not real money** and has no
+monetary value. Transport is serverless (public Nostr relays + link/QR
+fallback) with eventual consistency by replay validation — there is no
+global consensus and no push notification when the app is closed. Do not use
+these wallets for anything of value. MIT licensed — contributions welcome.

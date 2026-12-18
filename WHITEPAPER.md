@@ -202,7 +202,66 @@ educational build the demo attestor is a local wallet, clearly labelled.
 The principle: **the more provably real the human, the more their connection
 is worth** — without locking anyone out.
 
-## 9. Security: red-team attacks and defences
+## 9. Serverless transport (v3.3): relays, links and QR
+
+There is no Connection Coin server. Phones exchange signed protocol events
+through free public [Nostr](https://nostr.com) relays, with share links and
+QR codes as the always-available fallback.
+
+- **Envelope.** Each message is a Nostr event (NIP-01) of kind **30721**
+  (parameterized-replaceable range; each block/connection pair uses a unique
+  `d` tag, so nothing overwrites anything else — kind 1 was rejected because
+  it would spam social feeds). Content is a JSON envelope
+  `{v, app, type, payload}` with type `connect-request`, `connect-accept`,
+  `connect-done` or `block`. Subscriptions use the relay-filterable
+  single-letter tags `#p` (addressed to my transport key) and `#t`
+  (`connection-coin`, for blocks).
+- **Transport identity.** Relays verify a BIP-340 Schnorr signature before
+  accepting an event, so each wallet carries a separate secp256k1 transport
+  keypair (vendored @noble/curves 2.5.0, MIT — not home-rolled). It holds no
+  coins and is not the wallet identity; it only makes the phone reachable.
+- **Relays are untrusted couriers.** A relay can delay, drop or censor; it
+  cannot forge. Incoming events are Schnorr-verified, de-duplicated across
+  relays and rate-limited, then the *protocol* signatures inside
+  (ECDSA/ML-DSA) are verified before anything is applied. Blocks merge only
+  after full replay validation (§10); a forged mint arriving via relay is
+  rejected exactly like a forged mint in an imported file. Using several
+  relays at once plus the link/QR fallback mitigates censorship — it does
+  not eliminate it, and relay availability is outside our control.
+- **One tap each side.** A connect link/QR carries the inviter's address,
+  public key, transport key and a one-time invite code. The accepter taps
+  **Yes** once; their half-signed connection is published to the relays
+  addressed to the inviter, whose phone recognises its own invite code,
+  countersigns, seals, and publishes the finished connection + block back.
+  An acceptance *without* a live invite code — or a direct request — becomes
+  a prompt the recipient approves with one tap, so nobody can claim founding
+  spots by "accepting" an invite that was never issued. Prompt spam is
+  capped (one pending prompt per pair, small cap, 7-day expiry).
+- **Chain sync and consensus, honestly.** On open (and live while open) the
+  app fetches missing block events and merges those extending its chain
+  after replay validation. On a fork it keeps its own branch (first-seen
+  wins locally) and re-queues the signed connections/referrals/transfers
+  from fork/orphan blocks that involve its owner, so the human graph
+  converges even when block ancestry differs (for example after practising
+  with the local-only practice people, whose blocks are never published).
+  This is **eventual consistency by replay, not global consensus**: two
+  phones can temporarily disagree, mint amounts are computed from each
+  phone's replayed graph, and there is no fork-choice rule that forces one
+  canonical chain. Genesis-hash pinning and a real fork-choice rule remain
+  production work.
+- **Offline-first.** Everything works with no network: practice people,
+  local chain, link/QR connecting. Publishing queues while offline and
+  flushes on reconnect; relay status is shown in plain words
+  ("Connected ✓" / "Offline — will sync later").
+- **Limits.** No push notification when the app is closed (sync happens on
+  open / while open). Envelope payloads are public on relays — addresses,
+  display names and the connection graph are visible to relay operators and
+  anyone subscribed, the same privacy posture as the public graph itself.
+  Camera QR scanning uses the browser's built-in `BarcodeDetector` where
+  available (Chrome on Android); elsewhere, showing a QR and sharing links
+  still work.
+
+## 10. Security: red-team attacks and defences
 
 We attacked the system ourselves. Each attack below has a defence in code
 and a regression test in `tests/blockchain.test.js`.
@@ -232,6 +291,10 @@ and a regression test in `tests/blockchain.test.js`.
 | **Referral farming** (invite bots/alts, self-refer, claim established people) | Credit only when invitee becomes established; self/duplicate/late declarations rejected; bots never establish | Pays 0 |
 | **Quantum forgery of signatures** (future Shor attack on ECDSA) | Hybrid ECDSA + ML-DSA-65, both must verify; ML-DSA keys bound into signed payload | Holds if either scheme holds |
 | **Stripping the PQ signature** (downgrade a v2 event to ECDSA-only) | v2 shape requires ML-DSA keys + signatures from both parties | Rejected |
+| **Forged relay message** (fake request/block injected via a relay) | Schnorr envelope verified, then protocol signatures verified; blocks merge only after full replay validation | Rejected |
+| **Relay spam / duplicate flood** | De-duplication across relays, rate limit, one pending prompt per pair, prompt cap + expiry | Ignored |
+| **Fake "accept" to drain founding spots** | Auto-complete only for a live one-time invite code the inviter issued; anything else needs the recipient's tap | Prompted, not auto-connected |
+| **Relay censorship** (one relay drops our events) | Several relays at once + link/QR fallback; relays cannot forge, only delay/drop | Mitigated, not eliminated |
 
 ### Residual risks (honest limits)
 
@@ -247,26 +310,29 @@ and a regression test in `tests/blockchain.test.js`.
 - **Privacy.** The connection graph is public. A production version should
   support private connections that mint without revealing the counterparty
   (e.g. zero-knowledge proofs of established status).
-- **No live consensus yet.** This build is a single-device simulation with
-  export/import. A production network needs peer-to-peer propagation,
-  fork-choice rules and genesis-hash pinning by clients; without pinning, an
-  attacker can always fabricate an alternative chain that validates on its
-  own terms.
+- **No global consensus.** Transport is serverless (§9) with eventual
+  consistency by replay: forks keep the local branch, and signed items
+  involving the owner are re-queued so graphs converge. A production network
+  still needs fork-choice rules and genesis-hash pinning by clients; without
+  pinning, an attacker can always fabricate an alternative chain that
+  validates on its own terms. Relay censorship/delay is mitigated by using
+  several relays plus link/QR fallback, not eliminated.
 - **Attestor trust.** Tier flags are only as honest as the attestor. A
   production deployment needs a reputable KYC provider and attestor-key
   governance.
 
-## 10. Roadmap
+## 11. Roadmap
 
-1. Peer-to-peer sync (the gossip model in `src/network.js` is the seed).
-2. Private connections (ZK proofs), connection requests over QR/NFC for
-   in-person proving — the strongest "real human" signal of all.
+1. Fork-choice rule + genesis-hash pinning; incentivised relay nodes people
+   can run themselves (the gossip model in `src/network.js` is the seed).
+2. Private connections (ZK proofs); NFC for in-person proving — the
+   strongest "real human" signal of all. (QR connect codes shipped in v3.3.)
 3. Real KYC provider integration for Tier 1/2 attestations.
 4. Anti-Sybil refinements: account ageing, interaction-over-time maturity,
    vouching stakes that are slashed if a vouched cluster is flagged.
 5. Mobile wallet; M-Pesa on/off-ramp exploration for Kenyan users.
 
-## 11. Disclaimer
+## 12. Disclaimer
 
 Educational project. Connection Coin is not real money, has no monetary
 value, and nothing here is financial advice. The founder allocation and all

@@ -1,5 +1,51 @@
 # Changelog
 
+## v3.3.0 — December 2026 (serverless launch transport)
+
+No Connection Coin server: signed events travel through free public Nostr
+relays, with links/QR as fallback. Protocol rules unchanged; no rigged
+founder weight.
+
+### Added
+- **Nostr relay transport** (`src/relay.js`): kind-30721 envelopes
+  (`connect-request` / `connect-accept` / `connect-done` / `block`) over
+  several well-known free relays (damus, nos.lol, primal, nostr.net,
+  nostr.band — configurable in Advanced). BIP-340 Schnorr transport identity
+  per wallet via vendored **@noble/curves 2.5.0** (MIT; `@noble/hashes`
+  sha2/hmac added) — relays verify the envelope, protocol signatures inside
+  remain the source of truth.
+- **One-tap connecting**: connect link/QR carries a one-time invite code;
+  accepter taps Yes, inviter's phone auto-completes. Acceptances without a
+  live invite code and direct requests become one-tap prompts (founding
+  spots cannot be drained by fake accepts). Spam guards: de-duplication
+  across relays, rate limit, prompt cap/expiry.
+- **Chain sync**: sealed blocks published to relays (practice blocks never
+  published); on open, missing blocks merge only after full replay
+  validation — forged blocks rejected, duplicates ignored, forks keep the
+  local branch and re-queue the owner's signed items, orphans buffered.
+  Eventual consistency by replay, documented honestly (no global consensus,
+  no push when closed, censorship mitigated not eliminated).
+- **QR codes** (`src/qr.js`, vendored qrcode-generator 2.0.4 MIT): show-my-QR
+  for the connect link; camera scanning via built-in `BarcodeDetector`
+  where available.
+- **Offline-first**: publishing queues and flushes on reconnect; plain-words
+  relay status ("Connected ✓" / "Offline — will sync later").
+- 12 new tests (53 total, `tests/relay.test.js`, mock WebSocket — no live
+  network): envelope sign/verify/tamper, half-signed connection checks,
+  spam guard, queue/flush/dedupe/rate-limit, block merge
+  merged/duplicate/fork/orphan/invalid, QR smoke.
+- Service-worker cache v3.3 incl. relay/QR/vendor modules.
+
+## v3.2.0 — December 2026 (friendly mobile UI)
+
+### Changed
+- UI redesigned for non-technical phone users: one-tap account creation
+  (wallet silent, optional password in plain words), share-a-link connecting
+  with automatic signing, "You need 4 connections to earn 1 coin" progress,
+  founding badge/spots in plain words, practice people clearly labelled,
+  send-by-picking-a-person, all jargon under How-it-works/Advanced.
+  Protocol/crypto unchanged; 41/41 tests passed.
+
 ## v3.1.0 — December 2026 (Founding Programme + post-quantum hybrid crypto)
 
 ### Added

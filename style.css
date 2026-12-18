@@ -224,3 +224,20 @@ footer {
   color: var(--muted); font-size: 1rem; text-align: center;
 }
 [hidden] { display: none !important; }
+
+/* v3.3 relay status, QR, incoming requests */
+.relay-status { font-weight: 700; color: var(--muted); }
+.relay-status.on { color: var(--accent); }
+#qr-wrap { text-align: center; margin: 12px 0; }
+#qr-canvas {
+  width: min(320px, 90%); height: auto; background: #fff;
+  border-radius: 16px; padding: 8px;
+}
+#scan-wrap { margin: 12px 0; }
+#scan-video { width: 100%; border-radius: 16px; background: #000; }
+textarea {
+  width: 100%; padding: 12px 14px; background: #08160f; color: var(--text);
+  border: 2px solid var(--line); border-radius: 12px;
+  font-size: 1rem; font-family: ui-monospace, monospace;
+}
+.request-row { text-align: left; }
