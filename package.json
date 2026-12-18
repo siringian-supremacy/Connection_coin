@@ -1,16 +1,17 @@
 {
   "author": "Edward Siringi",
-  "description": "Learn blockchain by building one in your browser \u2014 signed transactions, proof-of-work mining and a peer-connection network. Educational, zero dependencies.",
+  "description": "Proof-of-Connection: mining is forming proven human connections. 4 established connections mint 1 coin; difficulty adjusts with demand. Educational, zero dependencies.",
   "engines": {
     "node": ">=18"
   },
   "keywords": [
     "blockchain",
-    "cryptocurrency",
-    "education",
-    "proof-of-work",
+    "proof-of-connection",
+    "social-graph",
+    "sybil-resistance",
     "ecdsa",
-    "pwa"
+    "pwa",
+    "education"
   ],
   "license": "MIT",
   "main": "src/blockchain.js",
@@ -20,5 +21,5 @@
     "test": "node --test tests/blockchain.test.js"
   },
   "type": "module",
-  "version": "2.0.0"
+  "version": "3.0.0"
 }

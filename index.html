@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0a0c10" />
-  <meta name="description" content="Connection Coin — learn blockchain by building one in your browser. Signed transactions, proof-of-work mining, and a peer network where every user connects to 4 others. Educational; not real money." />
+  <meta name="description" content="Connection Coin — Proof-of-Connection. Mining is forming proven human connections: 4 established connections mint 1 coin, difficulty adjusts with demand. Educational; not real money." />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Connection Coin — Learn Blockchain by Building One</title>
+  <title>Connection Coin — Proof-of-Connection</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
@@ -18,22 +18,23 @@
     <img src="./icons/icon-192.png" alt="" width="44" height="44" />
     <div>
       <h1>Connection Coin</h1>
-      <p>Learn blockchain by building one in your browser. Every user connects to 4 others.</p>
+      <p><strong>Proof-of-Connection:</strong> mining is forming proven human connections.
+         Connect to 4 established people, mint 1 coin. As demand rises, so does the price in connections.</p>
     </div>
   </header>
 
   <main>
     <section class="stats" aria-label="Network statistics">
-      <div><span id="stat-height">–</span><label>Block height</label></div>
+      <div><span id="stat-difficulty">–</span><label>Connections per coin (difficulty)</label></div>
       <div><span id="stat-supply">–</span><label>Total supply (CC)</label></div>
-      <div><span id="stat-pending">–</span><label>Pending txs</label></div>
-      <div><span id="stat-difficulty">–</span><label>Difficulty</label></div>
+      <div><span id="stat-minted">–</span><label>Minted by connections</label></div>
+      <div><span id="stat-height">–</span><label>Block height</label></div>
     </section>
 
     <section class="card" id="wallet-card">
       <h2>👛 Your wallet</h2>
       <div id="no-wallet">
-        <p>No wallet yet. Create one — it generates a real ECDSA keypair in your browser. Nothing leaves your device.</p>
+        <p>No wallet yet. Create one — a real ECDSA keypair generated in your browser. Nothing leaves your device.</p>
         <button id="create-wallet">Create wallet</button>
         <label class="file-btn">Import wallet JSON <input type="file" id="import-wallet" accept="application/json" hidden /></label>
       </div>
@@ -42,42 +43,86 @@
           <button id="copy-address" class="ghost">Copy</button></p>
         <p class="balance"><span id="user-balance">0</span> CC
           <small id="available-note"></small></p>
-        <button id="export-wallet" class="ghost">Export wallet JSON</button>
-        <button id="forget-wallet" class="ghost danger">Forget wallet</button>
+        <p id="wallet-meta" class="hint"></p>
+        <div class="progress" aria-label="Minting credit progress">
+          <div id="credit-bar"></div>
+        </div>
+        <p id="credit-note" class="hint"></p>
+        <div class="row">
+          <button id="export-wallet" class="ghost">Export wallet JSON</button>
+          <button id="forget-wallet" class="ghost danger">Forget wallet</button>
+        </div>
         <p class="warn">⚠️ Educational only: your private key is stored in this browser's localStorage. Never use it for real money.</p>
       </div>
     </section>
 
     <section class="card">
-      <h2>⛏️ Mine a block</h2>
-      <p>Mining seals pending transactions into a block by finding a nonce whose SHA-256 hash starts with
-         <code id="difficulty-zeros">00</code> — and pays you a <strong>50 CC</strong> reward. That's how new coins are born.</p>
-      <button id="mine" disabled>Mine block (+50 CC)</button>
-      <span id="mine-status" role="status"></span>
+      <h2>🕸️ Your connection network</h2>
+      <p>Every node is a person; node size = network weight. Coins are minted by
+         <strong>mutually-signed connections</strong> to established people — fresh alt accounts
+         and bot clusters weigh ~0 and mint nothing.</p>
+      <canvas id="network" width="760" height="420" aria-label="Connection graph visualisation"></canvas>
+      <p id="graph-note" class="hint"></p>
     </section>
 
     <section class="card">
-      <h2>💸 Send coins</h2>
+      <h2>🤝 Connect &amp; mint</h2>
+      <p>Try it with the <strong>demo community</strong> (simulated people, clearly labelled — they
+         countersign instantly so you can see minting work), including a high-weight
+         <strong>⭐ demo celebrity</strong>: connecting to them is worth more.</p>
+      <div class="row">
+        <button id="seed-demo">Seed demo community</button>
+        <span id="demo-status" role="status"></span>
+      </div>
+      <div id="demo-people"></div>
+      <hr />
+      <h3>Connect with a real person</h3>
+      <p class="hint">A connection needs <strong>both signatures</strong>. Create a request, send the
+         JSON to the other person, they import &amp; countersign it, then either of you submits it.</p>
+      <form id="request-form">
+        <label>Their address <input type="text" id="peer-address" placeholder="CC…" required autocomplete="off" /></label>
+        <label>Their public key (base64) <input type="text" id="peer-pubkey" placeholder="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…" required autocomplete="off" /></label>
+        <button type="submit" id="request-btn" disabled>Sign connection request (download JSON)</button>
+      </form>
+      <div class="row">
+        <label class="file-btn">Import &amp; countersign request <input type="file" id="import-request" accept="application/json" hidden /></label>
+        <span id="connect-status" role="status"></span>
+      </div>
+      <p class="hint">Your public key (share it so people can request you):<br /><code id="my-pubkey">—</code></p>
+    </section>
+
+    <section class="card">
+      <h2>🪪 Verification tiers (optional KYC)</h2>
+      <p>Proven humans weigh more: <strong>Tier 0</strong> open ×1 · <strong>Tier 1</strong> phone-verified ×1.5 ·
+         <strong>Tier 2</strong> ID-verified ×2.5. Only a signed flag is recorded — never documents.
+         In production a KYC provider signs the attestation; here a local <em>demo attestor</em> does, labelled as such.</p>
+      <p id="tier-note" class="hint"></p>
+      <div class="row">
+        <button id="tier1" class="ghost" disabled>Demo-verify Tier 1 (phone)</button>
+        <button id="tier2" class="ghost" disabled>Demo-verify Tier 2 (ID)</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>⛓️ Seal block &amp; send</h2>
+      <p>Sealing confirms pending connections/transfers (light proof-of-work seal for tamper-evidence).
+         <strong>Sealing pays nothing</strong> — only connections mint.</p>
+      <div class="row">
+        <button id="seal">Seal block</button>
+        <span id="seal-status" role="status"></span>
+      </div>
       <form id="send-form">
-        <label>Recipient address
-          <input type="text" id="recipient" placeholder="CC…" required autocomplete="off" /></label>
-        <label>Amount (CC)
-          <input type="number" id="amount" placeholder="10" min="0.000001" step="any" required /></label>
-        <label>Memo (optional)
-          <input type="text" id="memo" placeholder="For lunch" maxlength="80" /></label>
+        <label>Recipient address <input type="text" id="recipient" placeholder="CC…" required autocomplete="off" /></label>
+        <label>Amount (CC) <input type="number" id="amount" placeholder="1" min="0.000001" step="any" required /></label>
+        <label>Memo (optional) <input type="text" id="memo" placeholder="For lunch" maxlength="80" /></label>
         <button type="submit" id="send-btn" disabled>Sign &amp; send</button>
       </form>
       <p id="send-status" role="status"></p>
-      <p class="hint">Tip: create a second wallet in a private window, copy its address, send to it — then export/import the chain below to sync.</p>
     </section>
 
     <section class="card">
-      <h2>🕸️ The connection network</h2>
-      <p>Each peer connects to at most <strong>4 others</strong>. When you mine or send, news gossips hop-by-hop.
-         Watch it spread:</p>
-      <canvas id="network" width="640" height="360" aria-label="Peer network visualisation"></canvas>
-      <button id="propagate" class="ghost">Broadcast a block</button>
-      <span id="propagate-status" role="status"></span>
+      <h2>🪙 Mint history</h2>
+      <div id="mint-history"><p class="hint">No coins minted by connections yet. Seed the demo community and connect.</p></div>
     </section>
 
     <section class="card">
@@ -95,19 +140,19 @@
     </section>
 
     <section class="card learn">
-      <h2>🎓 How it works</h2>
+      <h2>🎓 How Proof-of-Connection works</h2>
       <ol>
-        <li><strong>Wallet = keypair.</strong> Your address is a hash of your public key. Only your private key can sign spending.</li>
-        <li><strong>Transactions are signed</strong> with ECDSA — change one digit of the amount and the signature breaks.</li>
-        <li><strong>Mining = proof of work.</strong> Miners brute-force a nonce until the block hash starts with zeros. Expensive to make, instant to check.</li>
-        <li><strong>Blocks link by hash.</strong> Each block contains the previous block's hash, so rewriting history breaks every link after it — try the tamper demo.</li>
-        <li><strong>Balances are computed, not stored.</strong> Your balance is just the sum of every transaction in the chain that mentions you.</li>
+        <li><strong>Connection = mining.</strong> Two people mutually sign a connection event. Each pair can only ever connect once.</li>
+        <li><strong>Established people only.</strong> Credit is earned only when the other person is embedded in the network (diverse connections + weight). Fresh alts and bot clusters weigh ~0.</li>
+        <li><strong>Weight = social capital.</strong> PageRank-style weight, discounted for clique-like neighbourhoods, multiplied by verification tier. Connecting to a celebrity is worth more (capped at 4 credit).</li>
+        <li><strong>Baseline 4 → 1 coin.</strong> Four average established connections mint 1 CC. Mint too fast and difficulty rises (4 → 6 → 10…); too slow and it eases. Bounded between 2 and 50.</li>
+        <li><strong>Founder allocation.</strong> Genesis transparently seeds 1,000,000 CC to the founder wallet. Every coin after that is minted by connections — see <a href="https://github.com/siringian-supremacy/Connection_coin/blob/main/WHITEPAPER.md">WHITEPAPER.md</a>.</li>
       </ol>
     </section>
   </main>
 
   <footer>
-    <p>Connection Coin is an educational project by Edward Siringi (est. April 2025, revived Dec 2026).
+    <p>Connection Coin is an educational project by Edward Siringi (est. April 2025; Proof-of-Connection v3, Dec 2026).
        It is <strong>not</strong> real money and has no monetary value. MIT licensed —
        <a href="https://github.com/siringian-supremacy/Connection_coin">source on GitHub</a>.</p>
   </footer>

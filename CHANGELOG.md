@@ -1,5 +1,43 @@
 # Changelog
 
+## v3.0.0 — December 2026 (Proof-of-Connection)
+
+The original idea, implemented faithfully: **mining is forming proven human
+connections.** The v2 proof-of-work mining reward is gone; sealing a block
+pays nothing. New coins are minted only by connections (plus the transparent
+genesis founder allocation).
+
+### Added
+- **Connection events**: mutually ECDSA-signed, unique pair ever, canonical
+  addresses (swapped/case duplicate tricks rejected), replay-proof payloads.
+- **Established rule**: credit only from embedded people (≥3 connections to
+  connected neighbours, real weight, non-clique neighbourhood). Alt wallets,
+  bot cliques and bot stars mint 0.
+- **Network weight**: PageRank × diversity discount (clustering²) × tier
+  multiplier; component-trust scaling for anonymous islands. Celebrity
+  connections mint more, capped at 4 credit.
+- **Difficulty adjustment**: baseline 4 credits = 1 CC; every 20 mints the
+  connections-per-coin adjusts toward the target mint rate, bounded [2, 50].
+- **Tiered optional KYC**: Tier 0 ×1, Tier 1 phone ×1.5, Tier 2 ID ×2.5 —
+  signed attestation flags only, trusted attestors only, no documents stored.
+- **Founder wallet + genesis allocation**: 1,000,000 CC seeded transparently
+  to `CC19c09fe83308d896ff1818d225510b531d0fefe2`, pinned in validation.
+- **UI**: connection-graph centrepiece (node size = weight), demo community
+  with a high-weight demo celebrity (labelled simulated), real connect-request
+  flow (sign → send JSON → countersign), tier badges, difficulty indicator,
+  mint history, credit progress.
+- **WHITEPAPER.md**: concept, formulas, founder transparency, Sybil analysis,
+  red-team attacks/defences table and honest residual risks.
+- **Red-team regression tests**: Sybil clique/star/ring, alt wallet, forged
+  and replayed signatures, duplicate pairs, self-connection, attestation
+  forgery/replay, timing games, overflow amounts, forged mints, tampered
+  genesis/chain import, double-mint across blocks. 30 tests total.
+
+### Changed
+- Validation now replays the full connection graph and recomputes every mint
+  exactly; forged mints fail even if the block is re-sealed.
+- README rewritten around Proof-of-Connection.
+
 ## v2.0.0 — December 2026 (the revival)
 
 Connection Coin started in April 2025 as a first blockchain experiment. It never
