@@ -1,4 +1,4 @@
-// v3.3 serverless transport tests. No live network: WebSocket is mocked,
+// v3.4 encrypted serverless transport tests. No live network: WebSocket is mocked,
 // relays are never contacted. Protocol rules are covered in blockchain.test.js.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ import {
 } from '../src/blockchain.js';
 import {
   RELAY_KIND, DEFAULT_RELAYS, isRelayUrl, ensureTransportKey,
-  createEnvelopeEvent, verifyNostrEvent, parseEnvelope,
+  createEnvelopeEvent, verifyNostrEvent, parseEnvelope, decryptEnvelope,
   connectionEnvelope, blockEnvelope, verifyConnectionSignatures,
   shouldPromptRequest, mergeRemoteBlock, prunePending, RelayClient,
 } from '../src/relay.js';
@@ -52,30 +52,47 @@ test('transport key is generated once and stable', async () => {
   assert.equal(second.publicKey, first.publicKey);
 });
 
-test('envelope event: Schnorr-signed, verifies, round-trips', async () => {
-  const w = await createWallet();
-  const { secretKey, publicKey } = ensureTransportKey(w);
-  const event = createEnvelopeEvent({ secretKey, type: 'connect-request',
-    payload: { hello: 'world' }, toNostrPublicKey: publicKey, dTag: 'conn-x' });
+test('envelope event: encrypted, Schnorr-signed, verifies, round-trips', async () => {
+  const [a, b, mallory] = await Promise.all([createWallet(), createWallet(), createWallet()]);
+  ensureTransportKey(a); ensureTransportKey(b); ensureTransportKey(mallory);
+  const event = await createEnvelopeEvent({ type: 'connect-request',
+    payload: { hello: 'world' }, toNostrPublicKey: b.nostrPublicKey,
+    recipientKemPublicKey: b.kemPublicKey });
   assert.equal(event.kind, RELAY_KIND);
-  assert.equal(event.pubkey, publicKey);
-  assert.ok(event.tags.some((t) => t[0] === 'p' && t[1] === publicKey));
+  assert.notEqual(event.pubkey, a.nostrPublicKey); // ephemeral sender key
+  assert.ok(event.tags.some((t) => t[0] === 'p' && t[1] === b.nostrPublicKey));
   assert.ok(event.tags.some((t) => t[0] === 't' && t[1] === 'connection-coin'));
   assert.equal(verifyNostrEvent(event), true);
-  assert.deepEqual(parseEnvelope(event).payload, { hello: 'world' });
+  const outer = parseEnvelope(event);
+  assert.equal(outer.payload, undefined);           // no plaintext payload
+  assert.equal(outer.type, undefined);              // type hidden too
+  assert.ok(!event.content.includes('world'));
+  const inner = await decryptEnvelope(event, b);
+  assert.equal(inner.type, 'connect-request');
+  assert.deepEqual(inner.payload, { hello: 'world' });
+  assert.equal(await decryptEnvelope(event, mallory), null); // wrong recipient
+  assert.equal(await decryptEnvelope(event, a), null);       // sender can't read it back
 });
 
 test('tampered envelope fails verification (content, id, signature, kind)', async () => {
-  const w = await createWallet();
-  const { secretKey } = ensureTransportKey(w);
-  const event = createEnvelopeEvent({ secretKey, type: 'block', payload: { block: {} } });
-  assert.equal(verifyNostrEvent({ ...event, content: '{"v":1,"app":"connection-coin","type":"block","payload":{"block":{"x":1}}}' }), false);
+  const [a, b] = await Promise.all([createWallet(), createWallet()]);
+  ensureTransportKey(b);
+  const event = await createEnvelopeEvent({ type: 'block', payload: { block: {} },
+    toNostrPublicKey: b.nostrPublicKey, recipientKemPublicKey: b.kemPublicKey });
+  assert.equal(verifyNostrEvent({ ...event, content: '{"v":2,"app":"connection-coin","enc":{"alg":"ML-KEM-768+AES-256-GCM","cipherText":"AA","iv":"AA","data":"AA"}}' }), false);
   assert.equal(verifyNostrEvent({ ...event, id: '0'.repeat(64) }), false);
   assert.equal(verifyNostrEvent({ ...event, sig: '0'.repeat(128) }), false);
   assert.equal(verifyNostrEvent({ ...event, kind: 1 }), false);
   assert.equal(verifyNostrEvent(null), false);
   assert.equal(parseEnvelope({ content: 'not json' }), null);
-  assert.equal(parseEnvelope({ content: '{"v":1,"app":"other","type":"block","payload":{}}' }), null);
+  assert.equal(parseEnvelope({ content: '{"v":2,"app":"other","enc":{}}' }), null);
+  // Legacy plaintext v1 envelopes are rejected outright (privacy).
+  assert.equal(parseEnvelope({ content: JSON.stringify({ v: 1, app: 'connection-coin',
+    type: 'block', payload: { block: {} } }) }), null);
+  // Tampered ciphertext decrypts to null, never throws.
+  const outer = parseEnvelope(event);
+  outer.enc.data = Buffer.from('tamperedtampered').toString('base64');
+  assert.equal(await decryptEnvelope(outer, b), null);
 });
 
 test('half-signed connection verifies; forged half and unsigned do not', async () => {
@@ -103,22 +120,32 @@ test('half-signed connection verifies; forged half and unsigned do not', async (
   assert.equal(both.signedBy.length, 2);
 });
 
-test('connection + block envelopes carry verifiable payloads', async () => {
+test('connection + block envelopes carry encrypted verifiable payloads', async () => {
   const [a, b] = await Promise.all([createWallet(), createWallet()]);
   ensureTransportKey(a); ensureTransportKey(b);
   const conn = await createSignedConnection(a, b, tick());
-  const env = connectionEnvelope({ wallet: a, type: 'connect-done', event: conn,
-    fromName: 'Amina', toNostrPublicKey: b.nostrPublicKey });
+  const env = await connectionEnvelope({ wallet: a, type: 'connect-done', event: conn,
+    fromName: 'Amina', toNostrPublicKey: b.nostrPublicKey,
+    recipientKemPublicKey: b.kemPublicKey });
   assert.equal(verifyNostrEvent(env), true);
-  const parsed = parseEnvelope(env);
-  assert.equal(parsed.payload.from.address, a.address);
-  assert.equal((await verifyConnectionSignatures(parsed.payload.event)).valid, true);
+  assert.ok(!JSON.stringify(env).includes(a.address));
+  assert.ok(!JSON.stringify(env).includes('Amina'));
+  const inner = await decryptEnvelope(env, b);
+  assert.equal(inner.payload.from.address, a.address);
+  assert.equal(inner.payload.from.kemPublicKey, a.kemPublicKey);
+  // Canonical JSON core intact inside the encryption.
+  assert.equal(inner.payload.event.a, conn.a);
+  assert.ok(inner.payload.event.signatureA && inner.payload.event.signatureB);
+  assert.equal((await verifyConnectionSignatures(inner.payload.event)).valid, true);
 
   const bc = new Blockchain({ difficulty: 1 });
   bc.sealBlock({ timestamp: tick() });
-  const blockEnv = blockEnvelope({ wallet: a, block: bc.latestBlock });
+  const blockEnv = await blockEnvelope({ wallet: a, block: bc.latestBlock,
+    toNostrPublicKey: b.nostrPublicKey, recipientKemPublicKey: b.kemPublicKey });
   assert.equal(verifyNostrEvent(blockEnv), true);
-  assert.equal(parseEnvelope(blockEnv).payload.block.hash, bc.latestBlock.hash);
+  assert.ok(!JSON.stringify(blockEnv).includes(bc.latestBlock.hash));
+  assert.equal((await decryptEnvelope(blockEnv, b)).payload.block.hash, bc.latestBlock.hash);
+  assert.equal(await decryptEnvelope(blockEnv, a), null);
 });
 
 test('spam guard: duplicate pair, cap and expiry', () => {
@@ -132,12 +159,13 @@ test('spam guard: duplicate pair, cap and expiry', () => {
 });
 
 test('RelayClient: queues offline, flushes on open, subscribes', async () => {
-  const w = await createWallet();
-  const { secretKey } = ensureTransportKey(w);
+  const [w, peer] = await Promise.all([createWallet(), createWallet()]);
+  ensureTransportKey(w); ensureTransportKey(peer);
   const client = mockClient();
-  client.subscribe([{ kinds: [RELAY_KIND], '#t': ['connection-coin'] }]);
+  client.subscribe([{ kinds: [RELAY_KIND], '#p': [w.nostrPublicKey] }]);
   client.connect();
-  const event = createEnvelopeEvent({ secretKey, type: 'block', payload: { block: {} } });
+  const event = await createEnvelopeEvent({ type: 'block', payload: { block: {} },
+    toNostrPublicKey: peer.nostrPublicKey, recipientKemPublicKey: peer.kemPublicKey });
   assert.equal(client.publish(event), 0);            // offline: queued
   assert.equal(client.status().queued, 1);
   const socket = MockWebSocket.instances[0];
@@ -150,22 +178,23 @@ test('RelayClient: queues offline, flushes on open, subscribes', async () => {
 });
 
 test('RelayClient: dedupes across relays, drops forged, rate-limits', async () => {
-  const w = await createWallet();
-  const { secretKey } = ensureTransportKey(w);
+  const [w, peer] = await Promise.all([createWallet(), createWallet()]);
+  ensureTransportKey(w); ensureTransportKey(peer);
   const received = [];
   const client = mockClient({ onEvent: (env) => received.push(env),
     maxEventsPerMinute: 3 });
   client.connect();
   const socket = MockWebSocket.instances[0];
   socket.simulateOpen();
-  const mk = (n) => createEnvelopeEvent({ secretKey, type: 'block',
-    payload: { block: { n } }, dTag: `block-${n}` });
-  const e1 = mk(1);
+  const mk = (n) => createEnvelopeEvent({ type: 'block',
+    payload: { block: { n } }, toNostrPublicKey: w.nostrPublicKey,
+    recipientKemPublicKey: w.kemPublicKey });
+  const e1 = await mk(1);
   socket.simulateEvent(e1);
   socket.simulateEvent(e1);                          // duplicate: ignored
-  socket.simulateEvent({ ...mk(2), sig: '0'.repeat(128) }); // forged: dropped
-  socket.simulateEvent(mk(3));
-  socket.simulateEvent(mk(4));                       // over rate limit: dropped
+  socket.simulateEvent({ ...(await mk(2)), sig: '0'.repeat(128) }); // forged: dropped
+  socket.simulateEvent(await mk(3));
+  socket.simulateEvent(await mk(4));                 // over rate limit: dropped
   assert.equal(received.length, 2);
   assert.ok(client.status().dropped >= 2);
   client.close();
