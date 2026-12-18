@@ -17,7 +17,11 @@ only the secp256k1 import closure: `secp256k1.js`, `utils.js`, and
 The single modification from upstream is rewriting bare import specifiers
 (`@noble/hashes/…`) to relative paths (`../noble-hashes/…`,
 `../../noble-hashes/…` from `abstract/`) so the modules load without a
-bundler/import map. No cryptographic code was changed. The QR `LICENSE`
+bundler/import map. No cryptographic code was changed. One file rename
+(v3.4.1): upstream `noble-hashes/_md.js` and `_u64.js` are vendored as
+`md.js` and `u64.js`, because GitHub Pages' Jekyll pipeline silently
+drops underscore-prefixed files — that 404 broke the whole app module
+graph in v3.3/v3.4 (blank page). A root `.nojekyll` is also shipped. The QR `LICENSE`
 file reproduces the MIT text from the package metadata (the upstream
 package declares MIT and carries the copyright header in each file, but
 ships no standalone licence file).
