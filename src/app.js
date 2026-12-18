@@ -1486,6 +1486,11 @@ $('reset-chain').onclick = () => {
 
 startRelays();
 render();
+// Tell the watchdog in index.html the app started (hides the
+// "Something didn't load" card if a slow network showed it).
+window.__ccReady = true;
+const appErrorCard = $('app-error');
+if (appErrorCard) appErrorCard.hidden = true;
 if (wallet) {
   resolvePendingAccept().then(render);
   processPendingDone();
